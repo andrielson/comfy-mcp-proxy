@@ -1,0 +1,21 @@
+{
+  "$schema": "https://github.com/dyoshikawa/rulesync/releases/latest/download/permissions-schema.json",
+  // `permission` must stay present: an empty record is valid, a missing key is
+  // a load error. Nothing is pre-approved here — the deepwiki MCP server is
+  // installed at user level, so this repository declares no MCP server and no
+  // permission for one.
+  "permission": {},
+  // The `claudecode` block makes `.claude/settings.json` fully generated, so
+  // rulesync stays the single source of truth and `agents:check` covers these
+  // keys as well. rulesync classifies `enabledPlugins` as trust-affecting and
+  // prints a warning on every run that processes it, even when nothing
+  // changes; `agents:check` passes `--silent` for that reason. Claude Code-only
+  // personal settings belong in `.claude/settings.local.json`, which rulesync
+  // does not manage here. A key removed from this block is not removed from
+  // `.claude/settings.json`: delete that file and run `bun run agents:generate`.
+  "claudecode": {
+    "enabledPlugins": {
+      "claude-md-management@anthropic-plugin-directory": true
+    }
+  }
+}

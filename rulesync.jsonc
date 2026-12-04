@@ -1,0 +1,16 @@
+{
+  "$schema": "https://github.com/dyoshikawa/rulesync/releases/latest/download/config-schema.json",
+  // One entry per agent this repository is configured for. The per-target form
+  // lists the features each agent gets, so the top-level `features` key is
+  // deliberately absent. No target lists `mcp` (MCP servers are installed at
+  // user level) or `skills`: skills live in `.agents/skills/` and are handled
+  // by the second run configured in `rulesync.agents-skills.jsonc`. Permissions
+  // stay on Claude Code only, where the feature also carries `enabledPlugins`.
+  "targets": {
+    "claudecode": ["rules", "permissions"],
+    "opencode": ["rules"],
+    "zcode": ["rules"],
+    "kilo": ["rules"],
+    "junie": ["rules"]
+  }
+}

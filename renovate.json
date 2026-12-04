@@ -1,0 +1,35 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "extends": ["config:recommended", "customManagers:biomeVersions"],
+  "schedule": ["before 6am on Monday"],
+  "semanticCommits": "enabled",
+  "minimumReleaseAge": "3 days",
+  "osvVulnerabilityAlerts": true,
+  "dependencyDashboard": {
+    "enabled": false
+  },
+  "configMigration": true,
+  "lockFileMaintenance": {
+    "enabled": true,
+    "schedule": ["before 6am on Thursday"]
+  },
+  "packageRules": [
+    {
+      "description": "Keep the biome.json $schema in the same PR as the @biomejs/biome bump",
+      "matchPackageNames": ["@biomejs/biome"],
+      "groupName": "biome"
+    },
+    {
+      "description": "Group minor and patch updates into a single PR; majors stay separate",
+      "matchUpdateTypes": ["minor", "patch"],
+      "groupName": "all non-major dependencies"
+    },
+    {
+      "description": "Automerge non-major updates and lock file maintenance once CI is green; majors stay manual",
+      "matchUpdateTypes": ["minor", "patch", "lockFileMaintenance"],
+      "automerge": true,
+      "platformAutomerge": false,
+      "automergeStrategy": "rebase"
+    }
+  ]
+}

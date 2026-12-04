@@ -1,0 +1,7 @@
+{
+  "$schema": "https://github.com/dyoshikawa/rulesync/releases/latest/download/mcp-schema.json",
+  // Empty on purpose: MCP servers are installed at user level, not per project.
+  // To declare one here, add it to `mcpServers` and list the `mcp` feature for
+  // the target in `rulesync.jsonc`.
+  "mcpServers": {}
+}

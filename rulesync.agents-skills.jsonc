@@ -1,0 +1,19 @@
+{
+  "$schema": "https://github.com/dyoshikawa/rulesync/releases/latest/download/config-schema.json",
+  // Second rulesync run, started by `agents:generate` and `agents:check`.
+  // `.agents/skills/` is the single canonical skills directory: third-party
+  // skills are installed there by the `skills` CLI (see the README) and
+  // `deepwiki` is maintained there by hand. OpenCode and ZCode read the
+  // directory directly, and the rulesync documentation says Junie does too; as
+  // that last point was not verified against Junie itself, this run mirrors
+  // the skills as plain copies into Claude Code, which does not read it, and
+  // Junie.
+  "inputRoots": [".agents"],
+  "targets": {
+    "claudecode": ["skills"],
+    "junie": ["skills"]
+  },
+  // Off on purpose: the orphan sweep that `delete` enables also removes
+  // hand-written skills that have no counterpart in `.agents/skills/`.
+  "delete": false
+}
