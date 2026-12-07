@@ -1,0 +1,15 @@
+// Repository layout shared by the suites: every path is resolved from this
+// file, so a suite behaves the same from any working directory.
+import { join } from 'node:path'
+
+export const repositoryRoot = join(import.meta.dir, '..', '..')
+
+export const dockerfilePath = join(repositoryRoot, 'src', 'Dockerfile')
+
+// The build context holds the Dockerfile and nothing else, which is why the
+// repository needs no .dockerignore.
+export const dockerfileContextDirectory = join(repositoryRoot, 'src')
+
+export const renovateConfigPath = join(repositoryRoot, 'renovate.json')
+
+export const workflowPath = join(repositoryRoot, '.github', 'workflows', 'ci.yml')
