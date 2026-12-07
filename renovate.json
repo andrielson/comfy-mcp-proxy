@@ -13,6 +13,58 @@
     "enabled": true,
     "schedule": ["before 6am on Thursday"]
   },
+  "customManagers": [
+    {
+      "customType": "regex",
+      "description": "comfy-cli version pin in the Dockerfile",
+      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
+      "matchStrings": ["(?:^|\\n)ARG UV_COMFY_CLI_VERSION=[\"']?(?<currentValue>[^\\s\"']+)[\"']?"],
+      "datasourceTemplate": "pypi",
+      "depNameTemplate": "comfy-cli"
+    },
+    {
+      "customType": "regex",
+      "description": "comfy-mcp version pin in the Dockerfile",
+      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
+      "matchStrings": ["(?:^|\\n)ARG UV_COMFY_MCP_VERSION=[\"']?(?<currentValue>[^\\s\"']+)[\"']?"],
+      "datasourceTemplate": "pypi",
+      "depNameTemplate": "comfy-mcp"
+    },
+    {
+      "customType": "regex",
+      "description": "mcp-proxy version pin in the Dockerfile",
+      "managerFilePatterns": ["/(^|/)Dockerfile$/"],
+      "matchStrings": ["(?:^|\\n)ARG UV_MCP_PROXY_VERSION=[\"']?(?<currentValue>[^\\s\"']+)[\"']?"],
+      "datasourceTemplate": "pypi",
+      "depNameTemplate": "mcp-proxy"
+    },
+    {
+      "customType": "regex",
+      "description": "semantic-release and its exec plugin, pinned in the CI workflow",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": [
+        "(?:^|\\n)\\s*--package (?<depName>semantic-release|@semantic-release/exec)@(?<currentValue>\\d+\\.\\d+\\.\\d+)"
+      ],
+      "datasourceTemplate": "npm",
+      "depNameTemplate": "{{{depName}}}"
+    },
+    {
+      "customType": "regex",
+      "description": "The Node that runs semantic-release, pinned in the CI workflow",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["(?:^|\\n)\\s*node-version: [\"']?(?<currentValue>\\d+\\.\\d+\\.\\d+)[\"']?"],
+      "datasourceTemplate": "node-version",
+      "depNameTemplate": "node"
+    },
+    {
+      "customType": "regex",
+      "description": "ShellCheck, pinned in the CI workflow",
+      "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
+      "matchStrings": ["(?:^|\\n)\\s*shellcheck_version=[\"']?(?<currentValue>v\\d+\\.\\d+\\.\\d+)[\"']?"],
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "koalaman/shellcheck"
+    }
+  ],
   "packageRules": [
     {
       "description": "Keep the biome.json $schema in the same PR as the @biomejs/biome bump",
@@ -20,16 +72,50 @@
       "groupName": "biome"
     },
     {
-      "description": "Group minor and patch updates into a single PR; majors stay separate",
+      "description": "Group minor and patch updates into a single PR; majors stay separate. The image pins and the tooling pinned in the workflow stay out, so each keeps a PR of its own",
       "matchUpdateTypes": ["minor", "patch"],
+      "matchDepNames": [
+        "!comfy-cli",
+        "!comfy-mcp",
+        "!mcp-proxy",
+        "!astral/uv",
+        "!semantic-release",
+        "!@semantic-release/exec",
+        "!node",
+        "!koalaman/shellcheck"
+      ],
       "groupName": "all non-major dependencies"
     },
     {
-      "description": "Automerge non-major updates and lock file maintenance once CI is green; majors stay manual",
+      "description": "Automerge non-major updates and lock file maintenance once CI is green; majors stay manual. squash is the repository's only merge method: an explicit rebase strategy would stop automerging in a squash-only repository",
       "matchUpdateTypes": ["minor", "patch", "lockFileMaintenance"],
       "automerge": true,
       "platformAutomerge": false,
-      "automergeStrategy": "rebase"
+      "automergeStrategy": "squash"
+    },
+    {
+      "description": "A version pin bump changes the published image, so it is typed fix: semantic-release then publishes a patch release, where the default chore prefix would ship a changed image under no new version",
+      "matchDepNames": ["comfy-cli", "comfy-mcp", "mcp-proxy", "astral/uv"],
+      "semanticCommitType": "fix"
+    },
+    {
+      "description": "comfy-mcp drives comfy-cli at run time: the two move together whenever both have an update",
+      "matchDepNames": ["comfy-cli", "comfy-mcp"],
+      "groupName": "comfy"
+    },
+    {
+      "description": "GitHub Actions are pinned by commit SHA; the digest updates Renovate keeps current are validated by the pull request's own CI run (majors stay manual)",
+      "matchDepTypes": ["action"],
+      "matchUpdateTypes": ["digest", "pinDigest"],
+      "groupName": "github action digests",
+      "automerge": true,
+      "platformAutomerge": false,
+      "automergeStrategy": "squash"
+    },
+    {
+      "description": "The release tooling, its Node and ShellCheck never run on pull requests, so their bumps are merged by hand",
+      "matchDepNames": ["semantic-release", "@semantic-release/exec", "node", "koalaman/shellcheck"],
+      "automerge": false
     }
   ]
 }

@@ -1,5 +1,5 @@
 {
-  "name": "bun-devops-template",
+  "name": "comfy-mcp-proxy",
   "scripts": {
     "agents:check": "rulesync generate --check --silent && rulesync generate --check --silent --config rulesync.agents-skills.jsonc",
     "agents:generate": "rulesync generate && rulesync generate --config rulesync.agents-skills.jsonc",
@@ -13,6 +13,8 @@
   },
   "devDependencies": {
     "@biomejs/biome": "2.6.10",
+    "@commitlint/cli": "21.3.0",
+    "@commitlint/config-conventional": "21.3.0",
     "@types/bun": "latest",
     "husky": "9.1.7",
     "lint-staged": "17.6.3",
