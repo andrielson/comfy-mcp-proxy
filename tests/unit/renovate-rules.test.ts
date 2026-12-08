@@ -3,7 +3,13 @@
 // before the config guard relies on it.
 import { describe, expect, test } from 'bun:test'
 
-import { type PackageRule, resolvePackageRules } from '../helpers/renovate-rules.ts'
+import {
+  effectiveIgnorePaths,
+  isPathIgnored,
+  type PackageRule,
+  type RenovateConfig,
+  resolvePackageRules,
+} from '../helpers/renovate-rules.ts'
 
 describe('resolvePackageRules', () => {
   test('matches any non-excluded dependency when matchDepNames lists only negations', () => {
@@ -98,5 +104,55 @@ describe('resolvePackageRules', () => {
       resolvePackageRules(rules, { depName: 'biome-schema', packageName: '@biomejs/biome', updateType: 'minor' })
         .groupName,
     ).toBe('biome')
+  })
+})
+
+describe('effectiveIgnorePaths and isPathIgnored', () => {
+  const baseConfig = (overrides: Partial<RenovateConfig> = {}): RenovateConfig => ({
+    extends: [],
+    customManagers: [],
+    packageRules: [],
+    ...overrides,
+  })
+
+  test('config:recommended inherits :ignoreModulesAndTests and ignores files under tests/', () => {
+    const config = baseConfig({ extends: ['config:recommended'] })
+
+    expect(effectiveIgnorePaths(config)).toContain('**/tests/**')
+    expect(isPathIgnored(config, 'tests/Dockerfile.comfyui')).toBe(true)
+    expect(isPathIgnored(config, 'tests/file-server/Dockerfile.file-server')).toBe(true)
+    expect(isPathIgnored(config, 'src/Dockerfile')).toBe(false)
+    expect(isPathIgnored(config, 'node_modules/example/package.json')).toBe(true)
+  })
+
+  test('ignorePresets excluding :ignoreModulesAndTests restores the built-in default ignorePaths', () => {
+    const config = baseConfig({
+      extends: ['config:recommended'],
+      ignorePresets: [':ignoreModulesAndTests'],
+    })
+
+    expect(isPathIgnored(config, 'tests/Dockerfile.comfyui')).toBe(false)
+    expect(isPathIgnored(config, 'tests/file-server/Dockerfile.file-server')).toBe(false)
+    expect(isPathIgnored(config, 'node_modules/example/package.json')).toBe(true)
+  })
+
+  test('an explicit top-level ignorePaths replaces the preset list (non-mergeable)', () => {
+    const config = baseConfig({
+      extends: ['config:recommended'],
+      ignorePaths: ['**/node_modules/**', '**/vendor/**'],
+    })
+
+    expect(effectiveIgnorePaths(config)).toEqual(['**/node_modules/**', '**/vendor/**'])
+    expect(isPathIgnored(config, 'tests/Dockerfile.comfyui')).toBe(false)
+    expect(isPathIgnored(config, 'node_modules/example/package.json')).toBe(true)
+    expect(isPathIgnored(config, 'vendor/lib/Dockerfile')).toBe(true)
+  })
+
+  test('matches plain directory prefixes as well as globs', () => {
+    const config = baseConfig({ ignorePaths: ['tests/file-server/', 'tests/Dockerfile.comfyui'] })
+
+    expect(isPathIgnored(config, 'tests/file-server/Dockerfile.file-server')).toBe(true)
+    expect(isPathIgnored(config, 'tests/Dockerfile.comfyui')).toBe(true)
+    expect(isPathIgnored(config, 'src/Dockerfile')).toBe(false)
   })
 })

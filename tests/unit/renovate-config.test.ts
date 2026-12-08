@@ -9,6 +9,7 @@ import { relative } from 'node:path'
 import { parseBaseImage, parseVersionPins, readDockerfile } from '../helpers/dockerfile.ts'
 import {
   appliesTo,
+  isPathIgnored,
   isRegexManager,
   type RegexManager,
   type RenovateConfig,
@@ -98,6 +99,16 @@ describe('Renovate rules cover the version pins', () => {
     for (const file of dockerfiles) {
       expect(file.relativePath).toMatch(builtInDockerfileManagerPattern)
     }
+  })
+
+  test('none of the tracked Dockerfiles or workflow files are excluded by Renovate ignorePaths, while node_modules stays ignored', () => {
+    for (const file of dockerfiles) {
+      expect(isPathIgnored(config, file.relativePath)).toBe(false)
+    }
+    expect(isPathIgnored(config, workflowFile)).toBe(false)
+    expect(isPathIgnored(config, 'package.json')).toBe(false)
+    expect(isPathIgnored(config, 'biome.json')).toBe(false)
+    expect(isPathIgnored(config, 'node_modules/example/package.json')).toBe(true)
   })
 
   for (const file of dockerfiles) {

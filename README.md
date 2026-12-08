@@ -457,7 +457,9 @@ for every version this repository carries:
 - **The test-only Dockerfiles** (`tests/Dockerfile.comfyui` and
   `tests/file-server/Dockerfile.file-server`) — `Comfy-Org/ComfyUI` through a regex rule
   against `COMFYUI_VERSION` (`github-tags`), and the `astral/uv` and `nginx` base images
-  through Renovate's Dockerfile support. Because `tests/Dockerfile.comfyui` shares
+  through Renovate's Dockerfile support (`renovate.json` overrides `config:recommended`'s
+  default `ignorePaths` so files under `tests/` are scanned while `node_modules` and other
+  vendor directories stay ignored). Because `tests/Dockerfile.comfyui` shares
   `astral/uv` with `src/Dockerfile`, one `fix` pull request updates both together.
   `Comfy-Org/ComfyUI` and `nginx` never enter the published Image and stay out of `fix`
   typing, so merging them never triggers a release; `Comfy-Org/ComfyUI` bumps travel in a

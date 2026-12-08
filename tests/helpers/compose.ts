@@ -34,6 +34,13 @@ export interface StartTestsStackOptions {
   runDockerBytes?: DockerBytesRunner
 }
 
+export interface VolumeReader {
+  // Reads exact bytes of a file inside the Compose volume through a read-only one-off container.
+  readFile: (relativePath: string) => Promise<Uint8Array>
+  // Lists all paths recursively under a directory inside the Compose volume through a read-only one-off container.
+  listEntries: (relativePath: string) => Promise<string[]>
+}
+
 export interface RunningTestsStack {
   project: string
   composeFile: string
@@ -45,10 +52,8 @@ export interface RunningTestsStack {
   volumeName: (volume: string) => Promise<string>
   // Resolves the project-scoped Docker network name via `docker network ls` labels.
   networkName: (network: string) => Promise<string>
-  // Reads exact bytes of a file inside a Compose volume through a read-only one-off container.
-  readVolumeFile: (volume: string, relativePath: string, readerImage: string) => Promise<Uint8Array>
-  // Lists all paths recursively under a Compose volume directory through a read-only one-off container.
-  listVolumeEntries: (volume: string, relativePath: string, readerImage: string) => Promise<string[]>
+  // Opens a read-only handle over one Compose volume, using `readerImage` for one-off reads.
+  volumeReader: (volume: string, readerImage: string) => VolumeReader
   // Copies a client-side file into a service's container under a directory,
   // creating the directory first. `docker cp` travels through the CLI, so it
   // works against any daemon host; returns the container path the file landed
@@ -183,46 +188,40 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     return resolved
   }
 
-  const readVolumeFile = async (volume: string, relativePath: string, readerImage: string): Promise<Uint8Array> => {
-    const resolvedVolume = await volumeName(volume)
-    const normalizedPath = relativePath.replace(/^\/+/, '')
-    const arguments_ = [
-      'run',
-      '--rm',
-      '--mount',
-      `type=volume,source=${resolvedVolume},target=/volume,readonly`,
-      '--entrypoint',
-      'cat',
-      readerImage,
-      `/volume/${normalizedPath}`,
-    ]
-    const result = await runDockerBytes(arguments_)
-    if (result.exitCode !== 0) {
-      throw new Error(formatCommandFailure(arguments_, result))
+  const volumeReader = (volume: string, readerImage: string): VolumeReader => {
+    const mountArguments = async (): Promise<string[]> => {
+      const resolvedVolume = await volumeName(volume)
+      return ['run', '--rm', '--mount', `type=volume,source=${resolvedVolume},target=/volume,readonly`]
     }
-    return result.stdout
-  }
 
-  const listVolumeEntries = async (volume: string, relativePath: string, readerImage: string): Promise<string[]> => {
-    const resolvedVolume = await volumeName(volume)
-    const normalizedPath = relativePath.replace(/^\/+/, '').replace(/\/+$/, '')
-    const targetPath = normalizedPath.length > 0 ? `/volume/${normalizedPath}` : '/volume'
-    const output = await docker([
-      'run',
-      '--rm',
-      '--mount',
-      `type=volume,source=${resolvedVolume},target=/volume,readonly`,
-      '--entrypoint',
-      'find',
-      readerImage,
-      targetPath,
-    ])
-    return output
-      .split('\n')
-      .map((line) => line.trim())
-      .filter((line) => line.length > 0)
-      .map((line) => line.replace(/^\/volume\/?/, ''))
-      .sort()
+    return {
+      readFile: async (relativePath: string): Promise<Uint8Array> => {
+        const normalizedPath = relativePath.replace(/^\/+/, '')
+        const arguments_ = [
+          ...(await mountArguments()),
+          '--entrypoint',
+          'cat',
+          readerImage,
+          `/volume/${normalizedPath}`,
+        ]
+        const result = await runDockerBytes(arguments_)
+        if (result.exitCode !== 0) {
+          throw new Error(formatCommandFailure(arguments_, result))
+        }
+        return result.stdout
+      },
+      listEntries: async (relativePath: string): Promise<string[]> => {
+        const normalizedPath = relativePath.replace(/^\/+/, '').replace(/\/+$/, '')
+        const targetPath = normalizedPath.length > 0 ? `/volume/${normalizedPath}` : '/volume'
+        const output = await docker([...(await mountArguments()), '--entrypoint', 'find', readerImage, targetPath])
+        return output
+          .split('\n')
+          .map((line) => line.trim())
+          .filter((line) => line.length > 0)
+          .map((line) => line.replace(/^\/volume\/?/, ''))
+          .sort()
+      },
+    }
   }
 
   const serviceLogs = async (service?: string): Promise<string> => {
@@ -271,8 +270,7 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     serviceImage,
     volumeName,
     networkName,
-    readVolumeFile,
-    listVolumeEntries,
+    volumeReader,
     copyIntoService,
     serviceLogs,
     sharedNetworkTarget: async (comfyuiService = 'comfyui', port = 8000): Promise<ProbeTarget> => {

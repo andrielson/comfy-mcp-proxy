@@ -50,10 +50,87 @@ export interface EffectivePackageRule {
 
 export interface RenovateConfig {
   extends: string[]
+  ignorePresets?: string[]
+  ignorePaths?: string[]
   // Each entry is validated by isRegexManager before the suites read it.
   customManagers: unknown[]
   packageRules: PackageRule[]
 }
+
+// Built-in default of Renovate's `ignorePaths` option (lib/config/options/index.ts).
+const defaultIgnorePaths: readonly string[] = ['**/node_modules/**', '**/bower_components/**']
+
+// Exact top-level `ignorePaths` declared by Renovate's internal
+// `:ignoreModulesAndTests` preset (lib/config/presets/internal/default.preset.ts).
+const ignoreModulesAndTestsPaths: readonly string[] = [
+  '**/node_modules/**',
+  '**/bower_components/**',
+  '**/vendor/**',
+  '**/examples/**',
+  '**/__tests__/**',
+  '**/test/**',
+  '**/tests/**',
+  '**/__fixtures__/**',
+]
+
+// Built-in Renovate presets that transitively extend `:ignoreModulesAndTests`
+// (lib/config/presets/internal/config.preset.ts).
+const presetsExtendingIgnoreModulesAndTests = new Set([
+  ':ignoreModulesAndTests',
+  'default:ignoreModulesAndTests',
+  'config:recommended',
+  'config:best-practices',
+  'config:js-app',
+  'config:js-lib',
+])
+
+const ignoresPreset = (config: RenovateConfig, shortName: string): boolean => {
+  const ignored = config.ignorePresets ?? []
+  return ignored.includes(`:${shortName}`) || ignored.includes(`default:${shortName}`)
+}
+
+// Resolves Renovate's effective top-level `ignorePaths`. In Renovate
+// `ignorePaths` is non-mergeable (`mergeable: false`), so an explicit top-level
+// array replaces any preset list; otherwise presets in `extends` (such as
+// `config:recommended` -> `:ignoreModulesAndTests`) supply it unless excluded
+// via `ignorePresets`.
+export const effectiveIgnorePaths = (config: RenovateConfig): string[] => {
+  if (config.ignorePaths !== undefined) {
+    return [...config.ignorePaths]
+  }
+  let resolved: readonly string[] = defaultIgnorePaths
+  for (const preset of config.extends) {
+    if (preset === ':includeNodeModules' || preset === 'default:includeNodeModules') {
+      if (!ignoresPreset(config, 'includeNodeModules')) {
+        resolved = []
+      }
+      continue
+    }
+    if (presetsExtendingIgnoreModulesAndTests.has(preset) && !ignoresPreset(config, 'ignoreModulesAndTests')) {
+      resolved = ignoreModulesAndTestsPaths
+    }
+  }
+  return [...resolved]
+}
+
+const matchesIgnorePath = (pattern: string, filePath: string): boolean => {
+  const normalizedFile = filePath.replaceAll('\\', '/').replace(/^\/+/, '')
+  const normalizedPattern = pattern.replaceAll('\\', '/').replace(/^\/+/, '')
+  if (normalizedPattern.length === 0) {
+    return false
+  }
+  if (normalizedFile === normalizedPattern) {
+    return true
+  }
+  const directoryPrefix = normalizedPattern.endsWith('/') ? normalizedPattern : `${normalizedPattern}/`
+  if (normalizedFile.startsWith(directoryPrefix)) {
+    return true
+  }
+  return new Bun.Glob(normalizedPattern).match(normalizedFile)
+}
+
+export const isPathIgnored = (config: RenovateConfig, filePath: string): boolean =>
+  effectiveIgnorePaths(config).some((pattern) => matchesIgnorePath(pattern, filePath))
 
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((item) => typeof item === 'string')

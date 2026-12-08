@@ -8,6 +8,7 @@ import { join } from 'node:path'
 
 import { type DockerRunner, startTestsStack } from '../helpers/compose.ts'
 import type { CommandResult } from '../helpers/docker.ts'
+import { generateAccessToken } from '../helpers/topologies.ts'
 
 const temporaryDirectories: string[] = []
 
@@ -34,6 +35,7 @@ describe('startTestsStack', () => {
   test('runs defensive down, build, up --detach --wait, and teardown with explicit --file and --project-name', async () => {
     const envPath = createTemporaryEnvPath()
     const composeFile = '/fake/tests/compose.yaml'
+    const accessToken = generateAccessToken()
     const calls: RecordedCall[] = []
     const runner: DockerRunner = async (arguments_, environment) => {
       calls.push({ arguments: arguments_, environment })
@@ -43,7 +45,7 @@ describe('startTestsStack', () => {
     const stack = await startTestsStack({
       composeFile,
       envPath,
-      environment: { MCP_PROXY_AUTH_TOKEN_SHARED: 'runtime-token' },
+      environment: { MCP_PROXY_AUTH_TOKEN_SHARED: accessToken },
       runDocker: runner,
     })
 
@@ -53,7 +55,7 @@ describe('startTestsStack', () => {
       [...prefix, 'build'],
       [...prefix, 'up', '--detach', '--wait'],
     ])
-    expect(calls[2]?.environment).toEqual({ MCP_PROXY_AUTH_TOKEN_SHARED: 'runtime-token' })
+    expect(calls[2]?.environment).toEqual({ MCP_PROXY_AUTH_TOKEN_SHARED: accessToken })
 
     await stack.stop()
     expect(calls[3]?.arguments).toEqual([...prefix, 'down', '--volumes', '--remove-orphans'])
@@ -214,7 +216,8 @@ describe('startTestsStack', () => {
       '{{.Name}}',
     ])
 
-    const bytes = await stack.readVolumeFile('comfyui-basedir', 'models/vae/shared-dummy.safetensors', 'reader:image')
+    const reader = stack.volumeReader('comfyui-basedir', 'reader:image')
+    const bytes = await reader.readFile('models/vae/shared-dummy.safetensors')
     expect(bytes).toEqual(expectedBytes)
     expect(calls.at(-1)).toEqual([
       'run',
@@ -295,7 +298,8 @@ describe('startTestsStack', () => {
 
     const stack = await startTestsStack({ composeFile, envPath, runDocker: runner })
 
-    const entries = await stack.listVolumeEntries('comfyui-basedir', 'models', 'reader:image')
+    const reader = stack.volumeReader('comfyui-basedir', 'reader:image')
+    const entries = await reader.listEntries('models')
     expect(entries).toEqual(['models', 'models/vae', 'models/vae/shared-dummy.safetensors'])
     expect(calls.at(-1)).toEqual([
       'run',

@@ -4,7 +4,7 @@
 // constant in the tests.
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 
-import { isComposeAvailable, type RunningTestsStack, startTestsStack } from '../helpers/compose.ts'
+import { isComposeAvailable, type RunningTestsStack, startTestsStack, type VolumeReader } from '../helpers/compose.ts'
 import { docker, dockerBytes } from '../helpers/docker.ts'
 import { parseVersionPins, readDockerfile, type VersionPin } from '../helpers/dockerfile.ts'
 import { probe } from '../helpers/http-probe.ts'
@@ -103,6 +103,37 @@ const waitUntilProxyReady = async (
   }
 }
 
+interface InspectedContainer {
+  Config?: { User?: string }
+  State?: { Health?: { Status?: string } }
+  NetworkSettings?: { Ports?: Record<string, unknown>; Networks?: Record<string, unknown> }
+}
+
+interface LiveServiceClient {
+  service: string
+  session: McpSession
+  callTool: (name: string, arguments_?: Record<string, unknown>, options?: McpRequestOptions) => Promise<ToolCall>
+  runWorkflow: (workflowName: string) => Promise<ToolCall>
+}
+
+const requireStatusPayload = (call: ToolCall): Record<string, unknown> => {
+  const payload = call.json.find(isWorkflowRunPayload)
+  expect(isWorkflowRunPayload(payload)).toBe(true)
+  if (!isWorkflowRunPayload(payload)) {
+    throw new Error(`expected a status payload in tool output:\n${toolResultText(call)}`)
+  }
+  return payload
+}
+
+const requireFolderPayload = (call: ToolCall, folder: string): Record<string, unknown> => {
+  const payload = call.json.find((entry) => isRecord(entry) && entry.folder === folder)
+  expect(isRecord(payload)).toBe(true)
+  if (!isRecord(payload)) {
+    throw new Error(`expected a folder=${folder} payload in tool output:\n${toolResultText(call)}`)
+  }
+  return payload
+}
+
 describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
   const sharedAccessToken = generateAccessToken()
   const namedAccessToken = generateAccessToken()
@@ -118,16 +149,18 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
 
   let stack: RunningTestsStack | undefined
   let comfyuiPins: ReadonlyMap<string, VersionPin> = new Map()
-  let sharedTarget: ProbeTarget
-  let namedTarget: ProbeTarget
-  let namedSharedModelsTarget: ProbeTarget
-  let sharedImage = ''
-  let namedImage = ''
-  let namedSharedModelsImage = ''
   let fileServerImage = ''
-  let sharedSession: McpSession
-  let namedSession: McpSession
-  let namedSharedModelsSession: McpSession
+  let basedirVolumeReader: VolumeReader
+  let sharedClient: LiveServiceClient
+  let namedClient: LiveServiceClient
+  let namedSharedModelsClient: LiveServiceClient
+
+  const requireStack = (): RunningTestsStack => {
+    if (stack === undefined) {
+      throw new Error('Tests stack is not running')
+    }
+    return stack
+  }
 
   const liveTest = (name: string, body: () => Promise<unknown>, service = sharedService): void =>
     test(
@@ -147,42 +180,73 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
       testTimeoutMs,
     )
 
-  const callLiveTool = async (
-    session: McpSession,
-    service: string,
-    name: string,
-    arguments_: Record<string, unknown> = {},
-    options: McpRequestOptions = { timeoutMs: requestTimeoutMs },
-  ): Promise<ToolCall> => {
-    const call = await callTool(session, name, arguments_, options)
-    if (call.exchange.status !== 200 || call.isError) {
-      const logs = stack === undefined ? '' : await stack.serviceLogs(service)
-      throw new Error(
-        `MCP tool ${name} failed (status ${call.exchange.status}, isError=${call.isError})\n` +
-          `tool output:\n${toolResultText(call)}\n` +
-          `MCP proxy logs (${service}):\n${logs}`,
-      )
+  const createServiceClient = (service: string, session: McpSession): LiveServiceClient => ({
+    service,
+    session,
+    callTool: async (
+      name: string,
+      arguments_: Record<string, unknown> = {},
+      options: McpRequestOptions = { timeoutMs: requestTimeoutMs },
+    ): Promise<ToolCall> => {
+      const call = await callTool(session, name, arguments_, options)
+      if (call.exchange.status !== 200 || call.isError) {
+        const logs = stack === undefined ? '' : await stack.serviceLogs(service)
+        throw new Error(
+          `MCP tool ${name} failed (status ${call.exchange.status}, isError=${call.isError})\n` +
+            `tool output:\n${toolResultText(call)}\n` +
+            `MCP proxy logs (${service}):\n${logs}`,
+        )
+      }
+      return call
+    },
+    runWorkflow: (workflowName: string): Promise<ToolCall> => {
+      const runningStack = stack
+      return runWorkflow(session, `${workflowsContainerDirectory}/${workflowName}`, {
+        workflowTimeoutSeconds,
+        requestTimeoutMs,
+        logs: runningStack === undefined ? undefined : () => runningStack.serviceLogs(service),
+      })
+    },
+  })
+
+  const assertIsolatedService = async (service: string): Promise<InspectedContainer> => {
+    const containerName = await requireStack().serviceContainer(service)
+    const inspected: unknown = JSON.parse(await docker('inspect', containerName))
+    if (!Array.isArray(inspected) || inspected.length === 0) {
+      throw new Error(`docker inspect returned no container entry for ${containerName}`)
     }
-    return call
+    const container = inspected[0] as InspectedContainer
+
+    const publishedPorts = Object.values(container.NetworkSettings?.Ports ?? {}).filter((binding) => binding !== null)
+    expect(publishedPorts).toEqual([])
+
+    const networkNames = Object.keys(container.NetworkSettings?.Networks ?? {})
+    expect(networkNames.length).toBeGreaterThan(0)
+    for (const networkName of networkNames) {
+      const internal = (await docker('network', 'inspect', '--format', '{{.Internal}}', networkName)).trim()
+      expect(internal).toBe('true')
+    }
+    return container
   }
 
   const readServedAsset = (filename: string): Promise<Uint8Array> =>
     dockerBytes('run', '--rm', '--entrypoint', 'cat', fileServerImage, `/usr/share/nginx/html/${filename}`)
 
-  const runLiveWorkflow = async (session: McpSession, service: string, workflowName: string): Promise<ToolCall> => {
-    // A local snapshot, so the diagnostics callback reads as defined even
-    // though `stack` itself is a mutable module binding.
-    const runningStack = stack
-    return runWorkflow(session, `${workflowsContainerDirectory}/${workflowName}`, {
-      workflowTimeoutSeconds,
-      requestTimeoutMs,
-      logs:
-        runningStack === undefined
-          ? undefined
-          : async () => {
-              return await runningStack.serviceLogs(service)
-            },
-    })
+  const expectRemoteModelFreeWorkflow = async (client: LiveServiceClient, label: string): Promise<void> => {
+    const startedAt = Date.now()
+    const run = await client.runWorkflow('no-model.json')
+    console.log(`run_workflow (${label}, model-free) took ${Date.now() - startedAt} ms`)
+
+    const payload = requireStatusPayload(run)
+    expect(payload.status).toBe('completed')
+    expect(stringValuesUnderKey(payload, 'host')).toContain('comfyui')
+
+    const outputUrls = stringValuesUnderKey(payload, 'outputs')
+    expect(outputUrls.length).toBeGreaterThan(0)
+    for (const url of outputUrls) {
+      expect(url.startsWith('http://comfyui:8188/view?')).toBe(true)
+    }
+    expect(outputUrls.some((url) => url.includes('filename=no-model'))).toBe(true)
   }
 
   beforeAll(async () => {
@@ -199,14 +263,15 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     console.log(`Tests stack project: ${stack.project}`)
 
     try {
-      sharedTarget = await stack.sharedNetworkTarget('comfyui')
-      namedTarget = await stack.namedServiceTarget(namedAlias)
-      namedSharedModelsTarget = await stack.namedServiceTarget(namedSharedModelsAlias)
+      const sharedTarget = await stack.sharedNetworkTarget('comfyui')
+      const namedTarget = await stack.namedServiceTarget(namedAlias)
+      const namedSharedModelsTarget = await stack.namedServiceTarget(namedSharedModelsAlias)
 
-      sharedImage = await stack.serviceImage(sharedService)
-      namedImage = await stack.serviceImage(namedService)
-      namedSharedModelsImage = await stack.serviceImage(namedSharedModelsService)
+      const sharedImage = await stack.serviceImage(sharedService)
+      const namedImage = await stack.serviceImage(namedService)
+      const namedSharedModelsImage = await stack.serviceImage(namedSharedModelsService)
       fileServerImage = await stack.serviceImage(fileServerService)
+      basedirVolumeReader = stack.volumeReader(basedirVolume, fileServerImage)
 
       await Promise.all([
         waitUntilProxyReady(stack, sharedService, sharedTarget, sharedImage, sharedAccessToken),
@@ -220,12 +285,14 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
         ),
       ])
 
-      sharedSession = await openMcpSession(sharedTarget, sharedImage, sharedAccessToken)
-      namedSession = await openMcpSession(namedTarget, namedImage, namedAccessToken)
-      namedSharedModelsSession = await openMcpSession(
-        namedSharedModelsTarget,
-        namedSharedModelsImage,
-        namedSharedModelsAccessToken,
+      sharedClient = createServiceClient(
+        sharedService,
+        await openMcpSession(sharedTarget, sharedImage, sharedAccessToken),
+      )
+      namedClient = createServiceClient(namedService, await openMcpSession(namedTarget, namedImage, namedAccessToken))
+      namedSharedModelsClient = createServiceClient(
+        namedSharedModelsService,
+        await openMcpSession(namedSharedModelsTarget, namedSharedModelsImage, namedSharedModelsAccessToken),
       )
 
       // The workflow fixtures travel to each Image container through the Docker
@@ -254,64 +321,21 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
 
   describe('Tests stack runtime invariants', () => {
     liveTest('ComfyUI is healthy as uid 1000 on an internal network with no published ports', async () => {
-      if (stack === undefined) {
-        throw new Error('Tests stack is not running')
-      }
-      const comfyuiContainer = await stack.serviceContainer('comfyui')
-      const inspected: unknown = JSON.parse(await docker('inspect', comfyuiContainer))
-      if (!Array.isArray(inspected) || inspected.length === 0) {
-        throw new Error(`docker inspect returned no container entry for ${comfyuiContainer}`)
-      }
-      const container = inspected[0] as {
-        Config?: { User?: string }
-        State?: { Health?: { Status?: string } }
-        NetworkSettings?: { Ports?: Record<string, unknown>; Networks?: Record<string, { NetworkID?: string }> }
-      }
+      const container = await assertIsolatedService('comfyui')
       expect(container.Config?.User).toBe('1000:1000')
       expect(container.State?.Health?.Status).toBe('healthy')
-
-      const publishedPorts = Object.values(container.NetworkSettings?.Ports ?? {}).filter((binding) => binding !== null)
-      expect(publishedPorts).toEqual([])
-
-      const networkNames = Object.keys(container.NetworkSettings?.Networks ?? {})
-      expect(networkNames.length).toBeGreaterThan(0)
-      for (const networkName of networkNames) {
-        const internal = (await docker('network', 'inspect', '--format', '{{.Internal}}', networkName)).trim()
-        expect(internal).toBe('true')
-      }
     })
 
     liveTest('both Named-service Image services run on the internal network with no published ports', async () => {
-      if (stack === undefined) {
-        throw new Error('Tests stack is not running')
-      }
       for (const service of [namedService, namedSharedModelsService]) {
-        const containerName = await stack.serviceContainer(service)
-        const inspected: unknown = JSON.parse(await docker('inspect', containerName))
-        if (!Array.isArray(inspected) || inspected.length === 0) {
-          throw new Error(`docker inspect returned no container entry for ${containerName}`)
-        }
-        const container = inspected[0] as {
-          NetworkSettings?: { Ports?: Record<string, unknown>; Networks?: Record<string, unknown> }
-        }
-        const publishedPorts = Object.values(container.NetworkSettings?.Ports ?? {}).filter(
-          (binding) => binding !== null,
-        )
-        expect(publishedPorts).toEqual([])
-
-        const networkNames = Object.keys(container.NetworkSettings?.Networks ?? {})
-        expect(networkNames.length).toBeGreaterThan(0)
-        for (const networkName of networkNames) {
-          const internal = (await docker('network', 'inspect', '--format', '{{.Internal}}', networkName)).trim()
-          expect(internal).toBe('true')
-        }
+        await assertIsolatedService(service)
       }
     })
   })
 
   describe('Shared-network topology', () => {
     liveTest('server_info reports ComfyUI running at the loopback default address', async () => {
-      const call = await callLiveTool(sharedSession, sharedService, 'server_info')
+      const call = await sharedClient.callTool('server_info')
       const running = valuesUnderKey(call.json, 'running')
       const urls = valuesUnderKey(call.json, 'url')
       expect(running).toContain(true)
@@ -320,7 +344,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
 
     liveTest('system_stats reports the exact ComfyUI Version pin from tests/Dockerfile.comfyui', async () => {
       const expectedVersion = pin(comfyuiPins, 'COMFYUI_VERSION').replace(/^v/, '')
-      const call = await callLiveTool(sharedSession, sharedService, 'system_stats')
+      const call = await sharedClient.callTool('system_stats')
       const reportedVersions = valuesUnderKey(call.json, 'comfyui_version')
       expect(reportedVersions.length).toBeGreaterThan(0)
       for (const version of reportedVersions) {
@@ -329,12 +353,8 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     })
 
     liveTest('search_models with folder vae returns an empty list before any download', async () => {
-      const call = await callLiveTool(sharedSession, sharedService, 'search_models', { folder: 'vae' })
-      const payload = call.json.find((entry) => isRecord(entry) && entry.folder === 'vae')
-      expect(isRecord(payload)).toBe(true)
-      if (!isRecord(payload)) {
-        return
-      }
+      const call = await sharedClient.callTool('search_models', { folder: 'vae' })
+      const payload = requireFolderPayload(call, 'vae')
       expect(payload.folder).toBe('vae')
       expect(payload.total).toBe(0)
       expect(payload.shown).toBe(0)
@@ -342,48 +362,37 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     })
 
     liveTest('download_model writes the dummy fixture into the Shared models directory with exact bytes', async () => {
-      if (stack === undefined) {
-        throw new Error('Tests stack is not running')
-      }
       const expectedBytes = await Bun.file(fileServerDummyPath).bytes()
       const servedBytes = await readServedAsset('dummy.safetensors')
       expect(servedBytes).toEqual(expectedBytes)
 
       const filename = 'shared-dummy.safetensors'
-      const call = await callLiveTool(sharedSession, sharedService, 'download_model', {
+      const call = await sharedClient.callTool('download_model', {
         url: 'http://file-server/dummy.safetensors',
         relative_path: 'models/vae',
         filename,
         wait: true,
       })
 
-      const payload = call.json.find((entry) => isRecord(entry) && typeof entry.status === 'string')
-      expect(isRecord(payload)).toBe(true)
-      if (!isRecord(payload)) {
-        return
-      }
+      const payload = requireStatusPayload(call)
       expect(payload.status).toBe('completed')
       expect(payload.completed_bytes).toBe(expectedBytes.byteLength)
       expect(payload.total_bytes).toBe(expectedBytes.byteLength)
       expect(payload.dest).toBe(`/root/comfy/ComfyUI/models/vae/${filename}`)
 
-      const volumeBytes = await stack.readVolumeFile(basedirVolume, `models/vae/${filename}`, fileServerImage)
+      const volumeBytes = await basedirVolumeReader.readFile(`models/vae/${filename}`)
       expect(volumeBytes).toEqual(expectedBytes)
     })
 
     liveTest('search_models with folder vae lists the downloaded dummy file with no ComfyUI restart', async () => {
-      const call = await callLiveTool(sharedSession, sharedService, 'search_models', { folder: 'vae' })
-      const payload = call.json.find((entry) => isRecord(entry) && entry.folder === 'vae')
-      expect(isRecord(payload)).toBe(true)
-      if (!isRecord(payload)) {
-        return
-      }
+      const call = await sharedClient.callTool('search_models', { folder: 'vae' })
+      const payload = requireFolderPayload(call, 'vae')
       expect(valuesUnderKey(payload.files, 'name')).toContain('shared-dummy.safetensors')
     })
 
     liveTest('download_model refuses a relative_path outside models', async () => {
       const call = await callTool(
-        sharedSession,
+        sharedClient.session,
         'download_model',
         {
           url: 'http://file-server/dummy.safetensors',
@@ -398,42 +407,31 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     })
 
     liveTest('download_model fetches both TAESD files into models/vae_approx with exact bytes', async () => {
-      if (stack === undefined) {
-        throw new Error('Tests stack is not running')
-      }
       const taesdFiles = ['taesd_encoder.pth', 'taesd_decoder.pth'] as const
 
       for (const filename of taesdFiles) {
         const servedBytes = await readServedAsset(filename)
         expect(servedBytes.byteLength).toBeGreaterThan(0)
 
-        const call = await callLiveTool(sharedSession, sharedService, 'download_model', {
+        const call = await sharedClient.callTool('download_model', {
           url: `http://file-server/${filename}`,
           relative_path: 'models/vae_approx',
           filename,
           wait: true,
         })
 
-        const payload = call.json.find((entry) => isRecord(entry) && typeof entry.status === 'string')
-        expect(isRecord(payload)).toBe(true)
-        if (!isRecord(payload)) {
-          return
-        }
+        const payload = requireStatusPayload(call)
         expect(payload.status).toBe('completed')
         expect(payload.completed_bytes).toBe(servedBytes.byteLength)
         expect(payload.total_bytes).toBe(servedBytes.byteLength)
         expect(payload.dest).toBe(`/root/comfy/ComfyUI/models/vae_approx/${filename}`)
 
-        const volumeBytes = await stack.readVolumeFile(basedirVolume, `models/vae_approx/${filename}`, fileServerImage)
+        const volumeBytes = await basedirVolumeReader.readFile(`models/vae_approx/${filename}`)
         expect(volumeBytes).toEqual(servedBytes)
       }
 
-      const listed = await callLiveTool(sharedSession, sharedService, 'search_models', { folder: 'vae_approx' })
-      const payload = listed.json.find((entry) => isRecord(entry) && entry.folder === 'vae_approx')
-      expect(isRecord(payload)).toBe(true)
-      if (!isRecord(payload)) {
-        return
-      }
+      const listed = await sharedClient.callTool('search_models', { folder: 'vae_approx' })
+      const payload = requireFolderPayload(listed, 'vae_approx')
       const listedNames = valuesUnderKey(payload.files, 'name')
       expect(listedNames).toContain('taesd_encoder.pth')
       expect(listedNames).toContain('taesd_decoder.pth')
@@ -444,14 +442,10 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
         'run_workflow completes the model-free workflow with /view output URLs, and fetch_outputs returns a valid PNG',
         async () => {
           const startedAt = Date.now()
-          const run = await runLiveWorkflow(sharedSession, sharedService, 'no-model.json')
+          const run = await sharedClient.runWorkflow('no-model.json')
           console.log(`run_workflow (model-free) took ${Date.now() - startedAt} ms`)
 
-          const payload = run.json.find(isWorkflowRunPayload)
-          expect(isWorkflowRunPayload(payload)).toBe(true)
-          if (!isWorkflowRunPayload(payload)) {
-            return
-          }
+          const payload = requireStatusPayload(run)
           expect(payload.status).toBe('completed')
           const promptId = promptIdOf(run)
           expect(typeof promptId).toBe('string')
@@ -467,7 +461,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
 
           // The same outputs come back through fetch_outputs as inline PNG
           // image blocks carrying a real PNG file's leading bytes.
-          const fetched = await callLiveTool(sharedSession, sharedService, 'fetch_outputs', {
+          const fetched = await sharedClient.callTool('fetch_outputs', {
             prompt_id: promptId,
             out_dir: `${workflowsOutputDirectory}/no-model`,
             inline_images: true,
@@ -491,14 +485,10 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
         'run_workflow completes the TAESD workflow, loading the downloaded root-owned files as uid 1000',
         async () => {
           const startedAt = Date.now()
-          const run = await runLiveWorkflow(sharedSession, sharedService, 'taesd.json')
+          const run = await sharedClient.runWorkflow('taesd.json')
           console.log(`run_workflow (TAESD) took ${Date.now() - startedAt} ms`)
 
-          const payload = run.json.find(isWorkflowRunPayload)
-          expect(isWorkflowRunPayload(payload)).toBe(true)
-          if (!isWorkflowRunPayload(payload)) {
-            return
-          }
+          const payload = requireStatusPayload(run)
           expect(payload.status).toBe('completed')
           expect(stringValuesUnderKey(payload, 'host')).toContain('127.0.0.1')
 
@@ -524,14 +514,11 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     liveTest(
       'download_model is refused with isError and writes nothing to the base-directory volume',
       async () => {
-        if (stack === undefined) {
-          throw new Error('Tests stack is not running')
-        }
         const filename = 'named-refused.safetensors'
-        const entriesBefore = await stack.listVolumeEntries(basedirVolume, 'models', fileServerImage)
+        const entriesBefore = await basedirVolumeReader.listEntries('models')
 
         const call = await callTool(
-          namedSession,
+          namedClient.session,
           'download_model',
           {
             url: 'http://file-server/dummy.safetensors',
@@ -544,7 +531,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
         expect(call.exchange.status).toBe(200)
         expect(call.isError).toBe(true)
 
-        const entriesAfter = await stack.listVolumeEntries(basedirVolume, 'models', fileServerImage)
+        const entriesAfter = await basedirVolumeReader.listEntries('models')
         expect(entriesAfter).toEqual(entriesBefore)
         expect(entriesAfter).not.toContain(`models/vae/${filename}`)
       },
@@ -553,26 +540,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
 
     liveTest(
       'run_workflow completes the model-free workflow against the remote ComfyUI service',
-      async () => {
-        const startedAt = Date.now()
-        const run = await runLiveWorkflow(namedSession, namedService, 'no-model.json')
-        console.log(`run_workflow (Named-service, model-free) took ${Date.now() - startedAt} ms`)
-
-        const payload = run.json.find(isWorkflowRunPayload)
-        expect(isWorkflowRunPayload(payload)).toBe(true)
-        if (!isWorkflowRunPayload(payload)) {
-          return
-        }
-        expect(payload.status).toBe('completed')
-        expect(stringValuesUnderKey(payload, 'host')).toContain('comfyui')
-
-        const outputUrls = stringValuesUnderKey(payload, 'outputs')
-        expect(outputUrls.length).toBeGreaterThan(0)
-        for (const url of outputUrls) {
-          expect(url.startsWith('http://comfyui:8188/view?')).toBe(true)
-        }
-        expect(outputUrls.some((url) => url.includes('filename=no-model'))).toBe(true)
-      },
+      () => expectRemoteModelFreeWorkflow(namedClient, 'Named-service'),
       namedService,
     )
   })
@@ -581,32 +549,25 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     liveTest(
       'download_model writes the dummy fixture under a unique filename into the Shared models directory with exact bytes',
       async () => {
-        if (stack === undefined) {
-          throw new Error('Tests stack is not running')
-        }
         const expectedBytes = await Bun.file(fileServerDummyPath).bytes()
         const servedBytes = await readServedAsset('dummy.safetensors')
         expect(servedBytes).toEqual(expectedBytes)
 
         const filename = 'named-shared-dummy.safetensors'
-        const call = await callLiveTool(namedSharedModelsSession, namedSharedModelsService, 'download_model', {
+        const call = await namedSharedModelsClient.callTool('download_model', {
           url: 'http://file-server/dummy.safetensors',
           relative_path: 'models/vae',
           filename,
           wait: true,
         })
 
-        const payload = call.json.find((entry) => isRecord(entry) && typeof entry.status === 'string')
-        expect(isRecord(payload)).toBe(true)
-        if (!isRecord(payload)) {
-          return
-        }
+        const payload = requireStatusPayload(call)
         expect(payload.status).toBe('completed')
         expect(payload.completed_bytes).toBe(expectedBytes.byteLength)
         expect(payload.total_bytes).toBe(expectedBytes.byteLength)
         expect(payload.dest).toBe(`/root/comfy/ComfyUI/models/vae/${filename}`)
 
-        const volumeBytes = await stack.readVolumeFile(basedirVolume, `models/vae/${filename}`, fileServerImage)
+        const volumeBytes = await basedirVolumeReader.readFile(`models/vae/${filename}`)
         expect(volumeBytes).toEqual(expectedBytes)
       },
       namedSharedModelsService,
@@ -614,26 +575,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
 
     liveTest(
       'run_workflow completes the model-free workflow against the remote ComfyUI service',
-      async () => {
-        const startedAt = Date.now()
-        const run = await runLiveWorkflow(namedSharedModelsSession, namedSharedModelsService, 'no-model.json')
-        console.log(`run_workflow (Named-service + shared models, model-free) took ${Date.now() - startedAt} ms`)
-
-        const payload = run.json.find(isWorkflowRunPayload)
-        expect(isWorkflowRunPayload(payload)).toBe(true)
-        if (!isWorkflowRunPayload(payload)) {
-          return
-        }
-        expect(payload.status).toBe('completed')
-        expect(stringValuesUnderKey(payload, 'host')).toContain('comfyui')
-
-        const outputUrls = stringValuesUnderKey(payload, 'outputs')
-        expect(outputUrls.length).toBeGreaterThan(0)
-        for (const url of outputUrls) {
-          expect(url.startsWith('http://comfyui:8188/view?')).toBe(true)
-        }
-        expect(outputUrls.some((url) => url.includes('filename=no-model'))).toBe(true)
-      },
+      () => expectRemoteModelFreeWorkflow(namedSharedModelsClient, 'Named-service + shared models'),
       namedSharedModelsService,
     )
   })
