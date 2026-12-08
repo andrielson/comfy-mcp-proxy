@@ -1,7 +1,6 @@
-// A reading of the Renovate regex custom managers, enough for the suites to
-// prove that every version pin in the repository is actually reached by a
-// rule: which files a rule applies to, and which dependencies it extracts
-// from a file's content.
+// A reading of the Renovate regex custom managers and packageRules, enough for
+// the suites to prove that every version pin in the repository is reached by a
+// rule and receives the expected grouping, commit type, and automerge policy.
 import { isRecord } from './json.ts'
 
 export interface RegexManager {
@@ -27,6 +26,21 @@ export interface PackageRule {
   matchPackageNames?: string[]
   matchDepTypes?: string[]
   matchUpdateTypes?: string[]
+  groupName?: string
+  automerge?: boolean
+  platformAutomerge?: boolean
+  automergeStrategy?: string
+  semanticCommitType?: string
+}
+
+export interface DependencyUpdate {
+  depName: string
+  packageName?: string
+  depType?: string
+  updateType: string
+}
+
+export interface EffectivePackageRule {
   groupName?: string
   automerge?: boolean
   platformAutomerge?: boolean
@@ -91,4 +105,75 @@ export const resolveDependencies = (manager: RegexManager, content: string): Res
     }
   }
   return dependencies
+}
+
+const matchesPattern = (pattern: string, value: string): boolean =>
+  pattern.length > 1 && pattern.startsWith('/') && pattern.endsWith('/')
+    ? new RegExp(pattern.slice(1, -1)).test(value)
+    : pattern === value
+
+// Renovate evaluates pattern lists (matchDepNames, matchPackageNames) with
+// OR across positive patterns and AND-NOT across negated `!` patterns; a list
+// containing only negations matches everything except the excluded entries.
+const matchesPatternList = (patterns: readonly string[], value: string): boolean => {
+  const positives: string[] = []
+  for (const entry of patterns) {
+    if (entry.startsWith('!')) {
+      if (matchesPattern(entry.slice(1), value)) {
+        return false
+      }
+      continue
+    }
+    positives.push(entry)
+  }
+  return positives.length === 0 || positives.some((pattern) => matchesPattern(pattern, value))
+}
+
+const matchesPackageRule = (rule: PackageRule, update: DependencyUpdate): boolean => {
+  if (rule.matchDepNames !== undefined && !matchesPatternList(rule.matchDepNames, update.depName)) {
+    return false
+  }
+  if (
+    rule.matchPackageNames !== undefined &&
+    !matchesPatternList(rule.matchPackageNames, update.packageName ?? update.depName)
+  ) {
+    return false
+  }
+  if (
+    rule.matchDepTypes !== undefined &&
+    (update.depType === undefined || !rule.matchDepTypes.includes(update.depType))
+  ) {
+    return false
+  }
+  if (rule.matchUpdateTypes !== undefined && !rule.matchUpdateTypes.includes(update.updateType)) {
+    return false
+  }
+  return true
+}
+
+// Effective configuration a dependency update receives after Renovate evaluates
+// packageRules in array order, with later matching rules overriding earlier ones.
+export const resolvePackageRules = (rules: readonly PackageRule[], update: DependencyUpdate): EffectivePackageRule => {
+  const effective: EffectivePackageRule = {}
+  for (const rule of rules) {
+    if (!matchesPackageRule(rule, update)) {
+      continue
+    }
+    if (rule.groupName !== undefined) {
+      effective.groupName = rule.groupName
+    }
+    if (rule.automerge !== undefined) {
+      effective.automerge = rule.automerge
+    }
+    if (rule.platformAutomerge !== undefined) {
+      effective.platformAutomerge = rule.platformAutomerge
+    }
+    if (rule.automergeStrategy !== undefined) {
+      effective.automergeStrategy = rule.automergeStrategy
+    }
+    if (rule.semanticCommitType !== undefined) {
+      effective.semanticCommitType = rule.semanticCommitType
+    }
+  }
+  return effective
 }
