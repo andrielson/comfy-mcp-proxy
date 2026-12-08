@@ -268,3 +268,27 @@ export const callTool = async (
   }
   return { exchange, isError, json, images }
 }
+
+// The text of every text content block, joined by newlines — a tool's textual
+// output, JSON or plain. Falls back to the JSON-RPC error message and then to
+// the raw body, so a failed call always has something to show in diagnostics.
+export const toolResultText = (call: ToolCall): string => {
+  const result = call.exchange.message?.result
+  const content = result?.content
+  const parts: string[] = []
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (isRecord(block) && typeof block.text === 'string') {
+        parts.push(block.text)
+      }
+    }
+  }
+  if (parts.length > 0) {
+    return parts.join('\n')
+  }
+  const rpcError = call.exchange.message?.error?.message
+  if (typeof rpcError === 'string' && rpcError.length > 0) {
+    return rpcError
+  }
+  return call.exchange.body
+}

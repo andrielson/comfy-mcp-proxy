@@ -27,3 +27,11 @@ export const fileServerDirectory = join(testsDirectory, 'file-server')
 export const fileServerDockerfilePath = join(fileServerDirectory, 'Dockerfile.file-server')
 
 export const fileServerDummyPath = join(fileServerDirectory, 'dummy.safetensors')
+
+// The API-format workflow fixtures the live Container suite copies into the
+// Image containers with `docker cp` before running them through `run_workflow`.
+export const workflowsDirectory = join(testsDirectory, 'workflows')
+
+export const noModelWorkflowPath = join(workflowsDirectory, 'no-model.json')
+
+export const taesdWorkflowPath = join(workflowsDirectory, 'taesd.json')

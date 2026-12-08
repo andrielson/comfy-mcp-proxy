@@ -3,6 +3,7 @@
 // COMPOSE_PROJECT_NAME can never hijack the stack, and container names and
 // image tags are resolved at run time rather than derived from conventions.
 import { execFileSync } from 'node:child_process'
+import { basename } from 'node:path'
 
 import { resolveComposeProject } from './compose-project.ts'
 import {
@@ -44,6 +45,11 @@ export interface RunningTestsStack {
   volumeName: (volume: string) => Promise<string>
   // Reads exact bytes of a file inside a Compose volume through a read-only one-off container.
   readVolumeFile: (volume: string, relativePath: string, readerImage: string) => Promise<Uint8Array>
+  // Copies a client-side file into a service's container under a directory,
+  // creating the directory first. `docker cp` travels through the CLI, so it
+  // works against any daemon host; returns the container path the file landed
+  // at (`<directory>/<basename>`).
+  copyIntoService: (service: string, localPath: string, containerDirectory: string) => Promise<string>
   // Captures logs for one service (or the whole stack when omitted), for failure diagnostics.
   serviceLogs: (service?: string) => Promise<string>
   // Builds a ProbeTarget inside the ComfyUI service's network namespace.
@@ -175,6 +181,22 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     return combineOutput(await runCompose(arguments_))
   }
 
+  const copyIntoService = async (service: string, localPath: string, containerDirectory: string): Promise<string> => {
+    const container = await serviceContainer(service)
+    const mkdirArguments = ['exec', container, 'mkdir', '--parents', containerDirectory]
+    const created = await runDocker(mkdirArguments)
+    if (created.exitCode !== 0) {
+      throw new Error(formatCommandFailure(mkdirArguments, created))
+    }
+    const target = `${containerDirectory}/${basename(localPath)}`
+    const copyArguments = ['cp', localPath, `${container}:${target}`]
+    const copied = await runDocker(copyArguments)
+    if (copied.exitCode !== 0) {
+      throw new Error(formatCommandFailure(copyArguments, copied))
+    }
+    return target
+  }
+
   const stop = async (): Promise<void> => {
     await runCompose(['down', '--volumes', '--remove-orphans'])
   }
@@ -200,6 +222,7 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     serviceImage,
     volumeName,
     readVolumeFile,
+    copyIntoService,
     serviceLogs,
     sharedNetworkTarget: async (comfyuiService = 'comfyui', port = 8000): Promise<ProbeTarget> => {
       const containerName = await serviceContainer(comfyuiService)

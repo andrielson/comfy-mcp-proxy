@@ -113,6 +113,68 @@ describe('startTestsStack', () => {
     expect(lastCall?.slice(-3)).toEqual(['down', '--volumes', '--remove-orphans'])
   })
 
+  test('copies a client-side file into a service container with mkdir --parents followed by docker cp', async () => {
+    const envPath = createTemporaryEnvPath()
+    const composeFile = '/fake/tests/compose.yaml'
+    const calls: string[][] = []
+    const runner: DockerRunner = async (arguments_) => {
+      calls.push([...arguments_])
+      if (arguments_.includes('ps') && arguments_.includes('comfy-mcp-shared')) {
+        return ok('abc123def456\n')
+      }
+      if (arguments_[0] === 'inspect' && arguments_.includes('{{.Name}}') && arguments_.includes('abc123def456')) {
+        return ok('/comfy-mcp-proxy-tests-12345678-comfy-mcp-shared-1\n')
+      }
+      return ok()
+    }
+
+    const stack = await startTestsStack({ composeFile, envPath, runDocker: runner })
+
+    const target = await stack.copyIntoService(
+      'comfy-mcp-shared',
+      '/repo/tests/workflows/no-model.json',
+      '/tmp/comfy-mcp-proxy-tests/workflows',
+    )
+    expect(target).toBe('/tmp/comfy-mcp-proxy-tests/workflows/no-model.json')
+    expect(calls.slice(-2)).toEqual([
+      [
+        'exec',
+        'comfy-mcp-proxy-tests-12345678-comfy-mcp-shared-1',
+        'mkdir',
+        '--parents',
+        '/tmp/comfy-mcp-proxy-tests/workflows',
+      ],
+      [
+        'cp',
+        '/repo/tests/workflows/no-model.json',
+        'comfy-mcp-proxy-tests-12345678-comfy-mcp-shared-1:/tmp/comfy-mcp-proxy-tests/workflows/no-model.json',
+      ],
+    ])
+  })
+
+  test('copyIntoService reports the failing docker command with its stderr', async () => {
+    const envPath = createTemporaryEnvPath()
+    const composeFile = '/fake/tests/compose.yaml'
+    const runner: DockerRunner = async (arguments_) => {
+      if (arguments_.includes('ps') && arguments_.includes('comfy-mcp-shared')) {
+        return ok('abc123def456\n')
+      }
+      if (arguments_[0] === 'inspect' && arguments_.includes('{{.Name}}') && arguments_.includes('abc123def456')) {
+        return ok('/comfy-mcp-proxy-tests-12345678-comfy-mcp-shared-1\n')
+      }
+      if (arguments_[0] === 'exec') {
+        return { exitCode: 1, stdout: '', stderr: 'container is not running' }
+      }
+      return ok()
+    }
+
+    const stack = await startTestsStack({ composeFile, envPath, runDocker: runner })
+
+    await expect(
+      stack.copyIntoService('comfy-mcp-shared', '/repo/tests/workflows/taesd.json', '/tmp/workflows'),
+    ).rejects.toThrow(/container is not running/)
+  })
+
   test('resolves a Compose volume by project and volume labels and reads a file read-only via a one-off container', async () => {
     const envPath = createTemporaryEnvPath()
     const composeFile = '/fake/tests/compose.yaml'

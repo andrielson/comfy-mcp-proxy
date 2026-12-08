@@ -16,10 +16,17 @@ import {
   type McpSession,
   openMcpSession,
   type ToolCall,
+  toolResultText,
 } from '../helpers/mcp-client.ts'
 import { pollUntil } from '../helpers/poll-until.ts'
-import { comfyuiDockerfilePath, fileServerDummyPath } from '../helpers/repository.ts'
+import {
+  comfyuiDockerfilePath,
+  fileServerDummyPath,
+  noModelWorkflowPath,
+  taesdWorkflowPath,
+} from '../helpers/repository.ts'
 import { generateAccessToken, type ProbeTarget } from '../helpers/topologies.ts'
+import { isWorkflowRunPayload, promptIdOf, runWorkflow } from '../helpers/workflows.ts'
 
 // Docker and the Compose plugin are optional on a developer machine: without
 // them the live tests skip with a visible notice. In CI the same situation is
@@ -40,6 +47,19 @@ const testTimeoutMs = 60_000
 const requestTimeoutMs = 30_000
 const teardownTimeoutMs = 60_000
 
+// `run_workflow` waits at the tool level for at most this long; it sits under
+// the request timeout above, so a hung workflow answers as a tool failure the
+// diagnostics can follow up on, never as a dropped connection.
+const workflowTimeoutSeconds = 25
+
+// Where the workflow fixtures live inside an Image container once copied in
+// with `docker cp` (client-side, so it works against any daemon host).
+const workflowsContainerDirectory = '/tmp/comfy-mcp-proxy-tests/workflows'
+const workflowsOutputDirectory = '/tmp/comfy-mcp-proxy-tests/outputs'
+
+// The first eight bytes of every PNG file.
+const pngSignature = new Uint8Array([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a])
+
 const pin = (pins: ReadonlyMap<string, VersionPin>, name: string): string => {
   const value = pins.get(name)?.value
   if (value === undefined) {
@@ -48,26 +68,12 @@ const pin = (pins: ReadonlyMap<string, VersionPin>, name: string): string => {
   return value
 }
 
-const extractToolText = (call: ToolCall): string => {
-  const result = call.exchange.message?.result
-  const content = result?.content
-  const parts: string[] = []
-  if (Array.isArray(content)) {
-    for (const block of content) {
-      if (isRecord(block) && typeof block.text === 'string') {
-        parts.push(block.text)
-      }
-    }
-  }
-  if (parts.length > 0) {
-    return parts.join('\n')
-  }
-  const rpcError = call.exchange.message?.error?.message
-  if (typeof rpcError === 'string' && rpcError.length > 0) {
-    return rpcError
-  }
-  return call.exchange.body
-}
+// Every string stored under `key`, flattening the arrays some payloads nest
+// their values in (run_workflow's `outputs` is one).
+const stringValuesUnderKey = (value: unknown, key: string): string[] =>
+  valuesUnderKey(value, key)
+    .flatMap((entry) => (Array.isArray(entry) ? entry : [entry]))
+    .filter((entry): entry is string => typeof entry === 'string')
 
 const waitUntilProxyReady = async (
   stack: RunningTestsStack,
@@ -140,7 +146,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
       const logs = stack === undefined ? '' : await stack.serviceLogs(service)
       throw new Error(
         `MCP tool ${name} failed (status ${call.exchange.status}, isError=${call.isError})\n` +
-          `tool output:\n${extractToolText(call)}\n` +
+          `tool output:\n${toolResultText(call)}\n` +
           `MCP proxy logs (${service}):\n${logs}`,
       )
     }
@@ -164,6 +170,11 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
       fileServerImage = await stack.serviceImage(fileServerService)
       await waitUntilProxyReady(stack, sharedService, sharedTarget, sharedImage, sharedAccessToken)
       sharedSession = await openMcpSession(sharedTarget, sharedImage, sharedAccessToken)
+      // The workflow fixtures travel to the Image container through the Docker
+      // CLI itself — a client-side transfer, never a bind mount from the
+      // repository, so the suite also works against a remote daemon host.
+      await stack.copyIntoService(sharedService, noModelWorkflowPath, workflowsContainerDirectory)
+      await stack.copyIntoService(sharedService, taesdWorkflowPath, workflowsContainerDirectory)
     } catch (error) {
       const logs = await stack.serviceLogs(sharedService)
       await stack.stop()
@@ -342,6 +353,102 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
       const listedNames = valuesUnderKey(payload.files, 'name')
       expect(listedNames).toContain('taesd_encoder.pth')
       expect(listedNames).toContain('taesd_decoder.pth')
+    })
+
+    describe('workflow execution', () => {
+      const runLiveWorkflow = async (workflowName: string): Promise<ToolCall> => {
+        // A local snapshot, so the diagnostics callback reads as defined even
+        // though `stack` itself is a mutable module binding.
+        const runningStack = stack
+        return runWorkflow(sharedSession, `${workflowsContainerDirectory}/${workflowName}`, {
+          workflowTimeoutSeconds,
+          requestTimeoutMs,
+          logs:
+            runningStack === undefined
+              ? undefined
+              : async () => {
+                  return await runningStack.serviceLogs(sharedService)
+                },
+        })
+      }
+
+      liveTest(
+        'run_workflow completes the model-free workflow with /view output URLs, and fetch_outputs returns a valid PNG',
+        async () => {
+          const startedAt = Date.now()
+          const run = await runLiveWorkflow('no-model.json')
+          console.log(`run_workflow (model-free) took ${Date.now() - startedAt} ms`)
+
+          const payload = run.json.find(isWorkflowRunPayload)
+          expect(isWorkflowRunPayload(payload)).toBe(true)
+          if (!isWorkflowRunPayload(payload)) {
+            return
+          }
+          expect(payload.status).toBe('completed')
+          const promptId = promptIdOf(run)
+          expect(typeof promptId).toBe('string')
+
+          // The outputs name ComfyUI's /view endpoint, reached at the loopback
+          // the Shared-network topology runs ComfyUI on.
+          const outputUrls = stringValuesUnderKey(payload, 'outputs')
+          expect(outputUrls.length).toBeGreaterThan(0)
+          for (const url of outputUrls) {
+            expect(url.startsWith('http://127.0.0.1:8188/view?')).toBe(true)
+          }
+          expect(outputUrls.some((url) => url.includes('filename=no-model'))).toBe(true)
+
+          // The same outputs come back through fetch_outputs as inline PNG
+          // image blocks carrying a real PNG file's leading bytes.
+          const fetched = await callLiveTool(sharedSession, sharedService, 'fetch_outputs', {
+            prompt_id: promptId,
+            out_dir: `${workflowsOutputDirectory}/no-model`,
+            inline_images: true,
+          })
+          const fetchedPayload = fetched.json.find((entry) => isRecord(entry) && entry.prompt_id === promptId)
+          expect(isRecord(fetchedPayload)).toBe(true)
+          expect(
+            stringValuesUnderKey(fetchedPayload, 'url').some((url) => url.startsWith('http://127.0.0.1:8188/view?')),
+          ).toBe(true)
+          expect(fetched.images.length).toBeGreaterThan(0)
+          for (const image of fetched.images) {
+            expect(image.mimeType).toBe('image/png')
+            const bytes = Uint8Array.from(atob(image.data), (character) => character.charCodeAt(0))
+            expect(bytes.length).toBeGreaterThanOrEqual(pngSignature.byteLength)
+            expect(Array.from(bytes.subarray(0, pngSignature.byteLength))).toEqual(Array.from(pngSignature))
+          }
+        },
+      )
+
+      liveTest(
+        'run_workflow completes the TAESD workflow, loading the downloaded root-owned files as uid 1000',
+        async () => {
+          const startedAt = Date.now()
+          const run = await runLiveWorkflow('taesd.json')
+          console.log(`run_workflow (TAESD) took ${Date.now() - startedAt} ms`)
+
+          const payload = run.json.find(isWorkflowRunPayload)
+          expect(isWorkflowRunPayload(payload)).toBe(true)
+          if (!isWorkflowRunPayload(payload)) {
+            return
+          }
+          expect(payload.status).toBe('completed')
+          expect(stringValuesUnderKey(payload, 'host')).toContain('127.0.0.1')
+
+          // The VAELoader node executed: ComfyUI — running as uid 1000, as the
+          // stack invariant above asserts — loaded the root-owned taesd files
+          // that arrived through download_model, without a restart.
+          const executedNodeIds = valuesUnderKey(payload, 'executed_node_ids')
+            .flatMap((entry) => (Array.isArray(entry) ? entry : [entry]))
+            .map((id) => String(id))
+          expect(executedNodeIds).toContain('1')
+
+          const outputUrls = stringValuesUnderKey(payload, 'outputs')
+          expect(outputUrls.length).toBeGreaterThan(0)
+          expect(
+            outputUrls.some((url) => url.startsWith('http://127.0.0.1:8188/view?') && url.includes('filename=taesd')),
+          ).toBe(true)
+        },
+      )
     })
   })
 })

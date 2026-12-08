@@ -10,6 +10,8 @@ import {
   type McpSession,
   openMcpSession,
   parseJsonRpcMessage,
+  type ToolCall,
+  toolResultText,
 } from '../helpers/mcp-client.ts'
 import type { ProbeTarget } from '../helpers/topologies.ts'
 
@@ -182,6 +184,53 @@ describe('callTool', () => {
 
     const absent = await callTool(stubSession(undefined), 'server_info')
     expect(absent.images).toEqual([])
+  })
+})
+
+describe('toolResultText', () => {
+  const callOf = (result: Record<string, unknown> | undefined, body = ''): ToolCall => ({
+    exchange: {
+      status: 200,
+      headers: { 'content-type': 'application/json' },
+      body,
+      message: result === undefined ? undefined : { jsonrpc: '2.0', id: 2, result },
+    },
+    isError: result?.isError === true,
+    json: [],
+    images: [],
+  })
+
+  test('joins the text of every text content block', () => {
+    const call = callOf({
+      isError: true,
+      content: [
+        { type: 'text', text: 'workflow failed' },
+        { type: 'image', mimeType: 'image/png', data: 'ignored' },
+        { type: 'text', text: 'node 3 raised' },
+      ],
+    })
+    expect(toolResultText(call)).toBe('workflow failed\nnode 3 raised')
+  })
+
+  test('falls back to the JSON-RPC error message when the result carries no text', () => {
+    const call: ToolCall = {
+      exchange: {
+        status: 200,
+        headers: {},
+        body: '{"jsonrpc":"2.0","id":2,"error":{"code":-32603,"message":"internal error"}}',
+        message: { jsonrpc: '2.0', id: 2, error: { code: -32603, message: 'internal error' } },
+      },
+      isError: false,
+      json: [],
+      images: [],
+    }
+    expect(toolResultText(call)).toBe('internal error')
+  })
+
+  test('falls back to the raw body and yields the empty string when there is nothing else', () => {
+    const raw = callOf(undefined, 'not json at all')
+    expect(toolResultText(raw)).toBe('not json at all')
+    expect(toolResultText(callOf({ content: [{ type: 'image', mimeType: 'image/png', data: 'aGk=' }] }))).toBe('')
   })
 })
 
