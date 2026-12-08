@@ -21,3 +21,9 @@ export const testsComposePath = join(testsDirectory, 'compose.yaml')
 export const testsEnvPath = join(testsDirectory, '.env')
 
 export const comfyuiDockerfilePath = join(testsDirectory, 'Dockerfile.comfyui')
+
+export const fileServerDirectory = join(testsDirectory, 'file-server')
+
+export const fileServerDockerfilePath = join(fileServerDirectory, 'Dockerfile.file-server')
+
+export const fileServerDummyPath = join(fileServerDirectory, 'dummy.safetensors')

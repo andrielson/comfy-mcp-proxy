@@ -112,4 +112,57 @@ describe('startTestsStack', () => {
     const lastCall = calls.at(-1)
     expect(lastCall?.slice(-3)).toEqual(['down', '--volumes', '--remove-orphans'])
   })
+
+  test('resolves a Compose volume by project and volume labels and reads a file read-only via a one-off container', async () => {
+    const envPath = createTemporaryEnvPath()
+    const composeFile = '/fake/tests/compose.yaml'
+    const calls: string[][] = []
+    const expectedBytes = new Uint8Array([0x00, 0x01, 0x02, 0xff])
+    const runner: DockerRunner = async (arguments_) => {
+      calls.push([...arguments_])
+      if (arguments_[0] === 'volume' && arguments_[1] === 'ls') {
+        return ok('comfy-mcp-proxy-tests-12345678_comfyui-basedir\n')
+      }
+      return ok()
+    }
+    const bytesRunner = async (
+      arguments_: readonly string[],
+    ): Promise<{ exitCode: number; stdout: Uint8Array; stderr: string }> => {
+      calls.push([...arguments_])
+      return { exitCode: 0, stdout: expectedBytes, stderr: '' }
+    }
+
+    const stack = await startTestsStack({
+      composeFile,
+      envPath,
+      runDocker: runner,
+      runDockerBytes: bytesRunner,
+    })
+
+    const resolvedVolume = await stack.volumeName('comfyui-basedir')
+    expect(resolvedVolume).toBe('comfy-mcp-proxy-tests-12345678_comfyui-basedir')
+    expect(calls.at(-1)).toEqual([
+      'volume',
+      'ls',
+      '--filter',
+      `label=com.docker.compose.project=${stack.project}`,
+      '--filter',
+      'label=com.docker.compose.volume=comfyui-basedir',
+      '--format',
+      '{{.Name}}',
+    ])
+
+    const bytes = await stack.readVolumeFile('comfyui-basedir', 'models/vae/shared-dummy.safetensors', 'reader:image')
+    expect(bytes).toEqual(expectedBytes)
+    expect(calls.at(-1)).toEqual([
+      'run',
+      '--rm',
+      '--mount',
+      'type=volume,source=comfy-mcp-proxy-tests-12345678_comfyui-basedir,target=/volume,readonly',
+      '--entrypoint',
+      'cat',
+      'reader:image',
+      '/volume/models/vae/shared-dummy.safetensors',
+    ])
+  })
 })

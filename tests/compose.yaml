@@ -38,6 +38,13 @@ services:
         volume:
           subpath: models
 
+  file-server:
+    build:
+      context: ./file-server
+      dockerfile: Dockerfile.file-server
+    networks:
+      - tests
+
 networks:
   tests:
     internal: true

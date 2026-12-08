@@ -12,6 +12,12 @@ export interface CommandResult {
   stderr: string
 }
 
+export interface BinaryCommandResult {
+  exitCode: number
+  stdout: Uint8Array
+  stderr: string
+}
+
 // Runs `docker <arguments>` and reports instead of throwing, for the callers
 // that inspect the exit code or clean up unconditionally.
 export const runDocker = async (
@@ -27,10 +33,35 @@ export const runDocker = async (
   }
 }
 
+// Runs `docker <arguments>` and returns raw standard output bytes without UTF-8
+// decoding, for binary payloads such as model files read from a volume.
+export const runDockerBytes = async (
+  arguments_: readonly string[],
+  environment?: Record<string, string>,
+): Promise<BinaryCommandResult> => {
+  const command = $`docker ${arguments_}`.quiet().nothrow()
+  const result = environment === undefined ? await command : await command.env({ ...process.env, ...environment })
+  return {
+    exitCode: result.exitCode,
+    stdout: new Uint8Array(result.stdout),
+    stderr: result.stderr.toString(),
+  }
+}
+
 // Runs `docker <arguments>` and returns its standard output, or throws with
 // the command and its standard error.
 export const docker = async (...arguments_: string[]): Promise<string> => {
   const result = await runDocker(arguments_)
+  if (result.exitCode !== 0) {
+    throw new Error(`docker ${arguments_.join(' ')} exited with code ${result.exitCode}\n${result.stderr.trim()}`)
+  }
+  return result.stdout
+}
+
+// Runs `docker <arguments>` and returns its raw standard output bytes, or
+// throws with the command and its standard error.
+export const dockerBytes = async (...arguments_: string[]): Promise<Uint8Array> => {
+  const result = await runDockerBytes(arguments_)
   if (result.exitCode !== 0) {
     throw new Error(`docker ${arguments_.join(' ')} exited with code ${result.exitCode}\n${result.stderr.trim()}`)
   }

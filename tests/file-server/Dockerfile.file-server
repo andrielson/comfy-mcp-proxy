@@ -1,0 +1,24 @@
+# syntax=docker/dockerfile:1
+# Test-only static HTTP file server for the Tests stack. Named distinctly from
+# the Image's `src/Dockerfile` so Renovate's `/(^|/)Dockerfile$/` rules never
+# match this file.
+#
+# All served assets are baked at build time so model downloads in the Container
+# suite run over plain HTTP on the internal network with zero repository bind
+# mounts and zero runtime internet access.
+ARG NGINX_VERSION=1.31.10-alpine
+
+FROM nginx:${NGINX_VERSION}
+
+# Deterministic dummy model fixture baked from the dedicated build context.
+COPY --chmod=0644 dummy.safetensors /usr/share/nginx/html/dummy.safetensors
+
+# TAESD encoder and decoder fetched at build time from a pinned commit with
+# SHA-256 verification.
+ADD --chmod=0644 --checksum=sha256:15bc6128f0ac51c673d3427216082ebfa62402ffc89763af74edfe259b32d49d https://raw.githubusercontent.com/madebyollin/taesd/fdbae2df989db95761f482efb8977e1182fb68d2/taesd_encoder.pth /usr/share/nginx/html/taesd_encoder.pth
+
+ADD --chmod=0644 --checksum=sha256:02873377c3f4659cd9f9adb2f718dcb434ba4c7bba3af3ee7bb95cbdabe2d3cf https://raw.githubusercontent.com/madebyollin/taesd/fdbae2df989db95761f482efb8977e1182fb68d2/taesd_decoder.pth /usr/share/nginx/html/taesd_decoder.pth
+
+# BusyBox wget in Alpine has no long option for `-q`.
+HEALTHCHECK --interval=5s --timeout=5s --start-period=10s --start-interval=1s --retries=5 \
+  CMD ["wget", "--spider", "-q", "http://127.0.0.1/dummy.safetensors"]

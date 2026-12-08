@@ -5,7 +5,13 @@
 import { execFileSync } from 'node:child_process'
 
 import { resolveComposeProject } from './compose-project.ts'
-import { type CommandResult, runDocker as defaultRunDocker, isDockerAvailable } from './docker.ts'
+import {
+  type BinaryCommandResult,
+  type CommandResult,
+  runDocker as defaultRunDocker,
+  runDockerBytes as defaultRunDockerBytes,
+  isDockerAvailable,
+} from './docker.ts'
 import { testsComposePath, testsEnvPath } from './repository.ts'
 import type { ProbeTarget } from './topologies.ts'
 
@@ -14,11 +20,17 @@ export type DockerRunner = (
   environment?: Record<string, string>,
 ) => Promise<CommandResult>
 
+export type DockerBytesRunner = (
+  arguments_: readonly string[],
+  environment?: Record<string, string>,
+) => Promise<BinaryCommandResult>
+
 export interface StartTestsStackOptions {
   environment?: Record<string, string>
   composeFile?: string
   envPath?: string
   runDocker?: DockerRunner
+  runDockerBytes?: DockerBytesRunner
 }
 
 export interface RunningTestsStack {
@@ -28,6 +40,10 @@ export interface RunningTestsStack {
   serviceContainer: (service: string) => Promise<string>
   // Resolves the project-scoped image name built for a service via `docker inspect`.
   serviceImage: (service: string) => Promise<string>
+  // Resolves the project-scoped Docker volume name via `docker volume ls` labels.
+  volumeName: (volume: string) => Promise<string>
+  // Reads exact bytes of a file inside a Compose volume through a read-only one-off container.
+  readVolumeFile: (volume: string, relativePath: string, readerImage: string) => Promise<Uint8Array>
   // Captures logs for one service (or the whole stack when omitted), for failure diagnostics.
   serviceLogs: (service?: string) => Promise<string>
   // Builds a ProbeTarget inside the ComfyUI service's network namespace.
@@ -55,7 +71,7 @@ export const isComposeAvailable = (): boolean => {
   return composeAvailable
 }
 
-const formatCommandFailure = (arguments_: readonly string[], result: CommandResult): string =>
+const formatCommandFailure = (arguments_: readonly string[], result: { exitCode: number; stderr: string }): string =>
   `docker ${arguments_.join(' ')} exited with code ${result.exitCode}\n${result.stderr.trim()}`
 
 const combineOutput = (result: CommandResult): string =>
@@ -65,6 +81,7 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
   const composeFile = options.composeFile ?? testsComposePath
   const envPath = options.envPath ?? testsEnvPath
   const runDocker = options.runDocker ?? defaultRunDocker
+  const runDockerBytes = options.runDockerBytes ?? defaultRunDockerBytes
   const environment = options.environment
   const project = await resolveComposeProject(envPath)
   const baseArguments = ['compose', '--file', composeFile, '--project-name', project]
@@ -112,6 +129,47 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     return (await docker(['inspect', '--format', '{{.Config.Image}}', containerId])).trim()
   }
 
+  const volumeName = async (volume: string): Promise<string> => {
+    const output = await docker([
+      'volume',
+      'ls',
+      '--filter',
+      `label=com.docker.compose.project=${project}`,
+      '--filter',
+      `label=com.docker.compose.volume=${volume}`,
+      '--format',
+      '{{.Name}}',
+    ])
+    const resolved = output
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.length > 0)
+    if (resolved === undefined) {
+      throw new Error(`compose volume ${volume} not found in project ${project}`)
+    }
+    return resolved
+  }
+
+  const readVolumeFile = async (volume: string, relativePath: string, readerImage: string): Promise<Uint8Array> => {
+    const resolvedVolume = await volumeName(volume)
+    const normalizedPath = relativePath.replace(/^\/+/, '')
+    const arguments_ = [
+      'run',
+      '--rm',
+      '--mount',
+      `type=volume,source=${resolvedVolume},target=/volume,readonly`,
+      '--entrypoint',
+      'cat',
+      readerImage,
+      `/volume/${normalizedPath}`,
+    ]
+    const result = await runDockerBytes(arguments_)
+    if (result.exitCode !== 0) {
+      throw new Error(formatCommandFailure(arguments_, result))
+    }
+    return result.stdout
+  }
+
   const serviceLogs = async (service?: string): Promise<string> => {
     const arguments_ = service === undefined ? ['logs', '--no-color'] : ['logs', '--no-color', service]
     return combineOutput(await runCompose(arguments_))
@@ -140,6 +198,8 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     composeFile,
     serviceContainer,
     serviceImage,
+    volumeName,
+    readVolumeFile,
     serviceLogs,
     sharedNetworkTarget: async (comfyuiService = 'comfyui', port = 8000): Promise<ProbeTarget> => {
       const containerName = await serviceContainer(comfyuiService)

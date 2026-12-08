@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 
 import { isComposeAvailable, type RunningTestsStack, startTestsStack } from '../helpers/compose.ts'
-import { docker } from '../helpers/docker.ts'
+import { docker, dockerBytes } from '../helpers/docker.ts'
 import { parseVersionPins, readDockerfile, type VersionPin } from '../helpers/dockerfile.ts'
 import { probe } from '../helpers/http-probe.ts'
 import { isRecord, valuesUnderKey } from '../helpers/json.ts'
@@ -18,7 +18,7 @@ import {
   type ToolCall,
 } from '../helpers/mcp-client.ts'
 import { pollUntil } from '../helpers/poll-until.ts'
-import { comfyuiDockerfilePath } from '../helpers/repository.ts'
+import { comfyuiDockerfilePath, fileServerDummyPath } from '../helpers/repository.ts'
 import { generateAccessToken, type ProbeTarget } from '../helpers/topologies.ts'
 
 // Docker and the Compose plugin are optional on a developer machine: without
@@ -100,11 +100,14 @@ const waitUntilProxyReady = async (
 describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
   const sharedAccessToken = generateAccessToken()
   const sharedService = 'comfy-mcp-shared'
+  const fileServerService = 'file-server'
+  const basedirVolume = 'comfyui-basedir'
 
   let stack: RunningTestsStack | undefined
   let comfyuiPins: ReadonlyMap<string, VersionPin> = new Map()
   let sharedTarget: ProbeTarget
   let sharedImage = ''
+  let fileServerImage = ''
   let sharedSession: McpSession
 
   const liveTest = (name: string, body: () => Promise<unknown>, service = sharedService): void =>
@@ -158,6 +161,7 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
     try {
       sharedTarget = await stack.sharedNetworkTarget('comfyui')
       sharedImage = await stack.serviceImage(sharedService)
+      fileServerImage = await stack.serviceImage(fileServerService)
       await waitUntilProxyReady(stack, sharedService, sharedTarget, sharedImage, sharedAccessToken)
       sharedSession = await openMcpSession(sharedTarget, sharedImage, sharedAccessToken)
     } catch (error) {
@@ -237,6 +241,107 @@ describe.skipIf(!composeAvailable)('Container suite (live Tests stack)', () => {
       expect(payload.total).toBe(0)
       expect(payload.shown).toBe(0)
       expect(payload.files).toEqual([])
+    })
+
+    const readServedAsset = (filename: string): Promise<Uint8Array> =>
+      dockerBytes('run', '--rm', '--entrypoint', 'cat', fileServerImage, `/usr/share/nginx/html/${filename}`)
+
+    liveTest('download_model writes the dummy fixture into the Shared models directory with exact bytes', async () => {
+      if (stack === undefined) {
+        throw new Error('Tests stack is not running')
+      }
+      const expectedBytes = await Bun.file(fileServerDummyPath).bytes()
+      const servedBytes = await readServedAsset('dummy.safetensors')
+      expect(servedBytes).toEqual(expectedBytes)
+
+      const filename = 'shared-dummy.safetensors'
+      const call = await callLiveTool(sharedSession, sharedService, 'download_model', {
+        url: 'http://file-server/dummy.safetensors',
+        relative_path: 'models/vae',
+        filename,
+        wait: true,
+      })
+
+      const payload = call.json.find((entry) => isRecord(entry) && typeof entry.status === 'string')
+      expect(isRecord(payload)).toBe(true)
+      if (!isRecord(payload)) {
+        return
+      }
+      expect(payload.status).toBe('completed')
+      expect(payload.completed_bytes).toBe(expectedBytes.byteLength)
+      expect(payload.total_bytes).toBe(expectedBytes.byteLength)
+      expect(payload.dest).toBe(`/root/comfy/ComfyUI/models/vae/${filename}`)
+
+      const volumeBytes = await stack.readVolumeFile(basedirVolume, `models/vae/${filename}`, fileServerImage)
+      expect(volumeBytes).toEqual(expectedBytes)
+    })
+
+    liveTest('search_models with folder vae lists the downloaded dummy file with no ComfyUI restart', async () => {
+      const call = await callLiveTool(sharedSession, sharedService, 'search_models', { folder: 'vae' })
+      const payload = call.json.find((entry) => isRecord(entry) && entry.folder === 'vae')
+      expect(isRecord(payload)).toBe(true)
+      if (!isRecord(payload)) {
+        return
+      }
+      expect(valuesUnderKey(payload.files, 'name')).toContain('shared-dummy.safetensors')
+    })
+
+    liveTest('download_model refuses a relative_path outside models', async () => {
+      const call = await callTool(
+        sharedSession,
+        'download_model',
+        {
+          url: 'http://file-server/dummy.safetensors',
+          relative_path: 'custom_nodes',
+          filename: 'blocked.safetensors',
+          wait: true,
+        },
+        { timeoutMs: requestTimeoutMs },
+      )
+      expect(call.exchange.status).toBe(200)
+      expect(call.isError).toBe(true)
+    })
+
+    liveTest('download_model fetches both TAESD files into models/vae_approx with exact bytes', async () => {
+      if (stack === undefined) {
+        throw new Error('Tests stack is not running')
+      }
+      const taesdFiles = ['taesd_encoder.pth', 'taesd_decoder.pth'] as const
+
+      for (const filename of taesdFiles) {
+        const servedBytes = await readServedAsset(filename)
+        expect(servedBytes.byteLength).toBeGreaterThan(0)
+
+        const call = await callLiveTool(sharedSession, sharedService, 'download_model', {
+          url: `http://file-server/${filename}`,
+          relative_path: 'models/vae_approx',
+          filename,
+          wait: true,
+        })
+
+        const payload = call.json.find((entry) => isRecord(entry) && typeof entry.status === 'string')
+        expect(isRecord(payload)).toBe(true)
+        if (!isRecord(payload)) {
+          return
+        }
+        expect(payload.status).toBe('completed')
+        expect(payload.completed_bytes).toBe(servedBytes.byteLength)
+        expect(payload.total_bytes).toBe(servedBytes.byteLength)
+        expect(payload.dest).toBe(`/root/comfy/ComfyUI/models/vae_approx/${filename}`)
+
+        const volumeBytes = await stack.readVolumeFile(basedirVolume, `models/vae_approx/${filename}`, fileServerImage)
+        expect(volumeBytes).toEqual(servedBytes)
+      }
+
+      const listed = await callLiveTool(sharedSession, sharedService, 'search_models', { folder: 'vae_approx' })
+      const payload = listed.json.find((entry) => isRecord(entry) && entry.folder === 'vae_approx')
+      expect(isRecord(payload)).toBe(true)
+      if (!isRecord(payload)) {
+        return
+      }
+      const listedNames = valuesUnderKey(payload.files, 'name')
+      expect(listedNames).toContain('taesd_encoder.pth')
+      expect(listedNames).toContain('taesd_decoder.pth')
     })
   })
 })
