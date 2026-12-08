@@ -38,6 +38,67 @@ services:
         volume:
           subpath: models
 
+  comfy-mcp-named:
+    build:
+      context: ../src
+      dockerfile: Dockerfile
+    command:
+      - --allowed-host=comfy-mcp:8000
+      - --host=0.0.0.0
+      - --port=8000
+      - --pass-environment
+      - --
+      - comfy-mcp
+    depends_on:
+      comfyui:
+        condition: service_healthy
+    environment:
+      COMFYUI_URL: http://comfyui:8188
+      DO_NOT_TRACK: "1"
+      MCP_PROXY_AUTH_TOKEN: ${MCP_PROXY_AUTH_TOKEN_NAMED:-}
+    init: true
+    networks:
+      tests:
+        aliases:
+          - comfy-mcp
+    volumes:
+      - type: volume
+        source: comfyui-basedir
+        target: /root/comfy/ComfyUI/models
+        volume:
+          subpath: models
+
+  comfy-mcp-named-shared-models:
+    build:
+      context: ../src
+      dockerfile: Dockerfile
+    command:
+      - --allowed-host=comfy-mcp-shared-models:8000
+      - --host=0.0.0.0
+      - --port=8000
+      - --pass-environment
+      - --
+      - comfy-mcp
+    depends_on:
+      comfyui:
+        condition: service_healthy
+    environment:
+      COMFYUI_URL: http://comfyui:8188
+      COMFY_MCP_REMOTE_SHARED_MODELS: "1"
+      DO_NOT_TRACK: "1"
+      MCP_PROXY_AUTH_TOKEN: ${MCP_PROXY_AUTH_TOKEN_NAMED_SHARED_MODELS:-}
+    init: true
+    networks:
+      tests:
+        aliases:
+          - comfy-mcp-shared-models
+    volumes:
+      - type: volume
+        source: comfyui-basedir
+        target: /root/comfy/ComfyUI/models
+        volume:
+          subpath: models
+
   file-server:
     build:
       context: ./file-server

@@ -43,8 +43,12 @@ export interface RunningTestsStack {
   serviceImage: (service: string) => Promise<string>
   // Resolves the project-scoped Docker volume name via `docker volume ls` labels.
   volumeName: (volume: string) => Promise<string>
+  // Resolves the project-scoped Docker network name via `docker network ls` labels.
+  networkName: (network: string) => Promise<string>
   // Reads exact bytes of a file inside a Compose volume through a read-only one-off container.
   readVolumeFile: (volume: string, relativePath: string, readerImage: string) => Promise<Uint8Array>
+  // Lists all paths recursively under a Compose volume directory through a read-only one-off container.
+  listVolumeEntries: (volume: string, relativePath: string, readerImage: string) => Promise<string[]>
   // Copies a client-side file into a service's container under a directory,
   // creating the directory first. `docker cp` travels through the CLI, so it
   // works against any daemon host; returns the container path the file landed
@@ -54,6 +58,8 @@ export interface RunningTestsStack {
   serviceLogs: (service?: string) => Promise<string>
   // Builds a ProbeTarget inside the ComfyUI service's network namespace.
   sharedNetworkTarget: (comfyuiService?: string, port?: number) => Promise<ProbeTarget>
+  // Builds a ProbeTarget on a Compose network targeting an Image service by its network alias.
+  namedServiceTarget: (host: string, network?: string, port?: number) => Promise<ProbeTarget>
   // Tears down containers, volumes and networks of the Tests stack.
   stop: () => Promise<void>
 }
@@ -156,6 +162,27 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     return resolved
   }
 
+  const networkName = async (network: string): Promise<string> => {
+    const output = await docker([
+      'network',
+      'ls',
+      '--filter',
+      `label=com.docker.compose.project=${project}`,
+      '--filter',
+      `label=com.docker.compose.network=${network}`,
+      '--format',
+      '{{.Name}}',
+    ])
+    const resolved = output
+      .split('\n')
+      .map((line) => line.trim())
+      .find((line) => line.length > 0)
+    if (resolved === undefined) {
+      throw new Error(`compose network ${network} not found in project ${project}`)
+    }
+    return resolved
+  }
+
   const readVolumeFile = async (volume: string, relativePath: string, readerImage: string): Promise<Uint8Array> => {
     const resolvedVolume = await volumeName(volume)
     const normalizedPath = relativePath.replace(/^\/+/, '')
@@ -174,6 +201,28 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
       throw new Error(formatCommandFailure(arguments_, result))
     }
     return result.stdout
+  }
+
+  const listVolumeEntries = async (volume: string, relativePath: string, readerImage: string): Promise<string[]> => {
+    const resolvedVolume = await volumeName(volume)
+    const normalizedPath = relativePath.replace(/^\/+/, '').replace(/\/+$/, '')
+    const targetPath = normalizedPath.length > 0 ? `/volume/${normalizedPath}` : '/volume'
+    const output = await docker([
+      'run',
+      '--rm',
+      '--mount',
+      `type=volume,source=${resolvedVolume},target=/volume,readonly`,
+      '--entrypoint',
+      'find',
+      readerImage,
+      targetPath,
+    ])
+    return output
+      .split('\n')
+      .map((line) => line.trim())
+      .filter((line) => line.length > 0)
+      .map((line) => line.replace(/^\/volume\/?/, ''))
+      .sort()
   }
 
   const serviceLogs = async (service?: string): Promise<string> => {
@@ -221,7 +270,9 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
     serviceContainer,
     serviceImage,
     volumeName,
+    networkName,
     readVolumeFile,
+    listVolumeEntries,
     copyIntoService,
     serviceLogs,
     sharedNetworkTarget: async (comfyuiService = 'comfyui', port = 8000): Promise<ProbeTarget> => {
@@ -230,6 +281,14 @@ export const startTestsStack = async (options: StartTestsStackOptions = {}): Pro
         baseUrl: `http://127.0.0.1:${port}`,
         host: '127.0.0.1',
         clientNetworkArguments: ['--network', `container:${containerName}`],
+      }
+    },
+    namedServiceTarget: async (host: string, network = 'tests', port = 8000): Promise<ProbeTarget> => {
+      const resolvedNetwork = await networkName(network)
+      return {
+        baseUrl: `http://${host}:${port}`,
+        host,
+        clientNetworkArguments: ['--network', resolvedNetwork],
       }
     },
     stop,

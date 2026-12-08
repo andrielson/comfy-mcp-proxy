@@ -227,4 +227,85 @@ describe('startTestsStack', () => {
       '/volume/models/vae/shared-dummy.safetensors',
     ])
   })
+
+  test('resolves a Compose network by project and network labels and builds a Named-service ProbeTarget', async () => {
+    const envPath = createTemporaryEnvPath()
+    const composeFile = '/fake/tests/compose.yaml'
+    const calls: string[][] = []
+    const runner: DockerRunner = async (arguments_) => {
+      calls.push([...arguments_])
+      if (arguments_[0] === 'network' && arguments_[1] === 'ls') {
+        return ok('comfy-mcp-proxy-tests-12345678_tests\n')
+      }
+      return ok()
+    }
+
+    const stack = await startTestsStack({ composeFile, envPath, runDocker: runner })
+
+    const resolvedNetwork = await stack.networkName('tests')
+    expect(resolvedNetwork).toBe('comfy-mcp-proxy-tests-12345678_tests')
+    expect(calls.at(-1)).toEqual([
+      'network',
+      'ls',
+      '--filter',
+      `label=com.docker.compose.project=${stack.project}`,
+      '--filter',
+      'label=com.docker.compose.network=tests',
+      '--format',
+      '{{.Name}}',
+    ])
+
+    expect(await stack.namedServiceTarget('comfy-mcp')).toEqual({
+      baseUrl: 'http://comfy-mcp:8000',
+      host: 'comfy-mcp',
+      clientNetworkArguments: ['--network', 'comfy-mcp-proxy-tests-12345678_tests'],
+    })
+
+    expect(await stack.namedServiceTarget('comfy-mcp-shared-models', 'tests', 9000)).toEqual({
+      baseUrl: 'http://comfy-mcp-shared-models:9000',
+      host: 'comfy-mcp-shared-models',
+      clientNetworkArguments: ['--network', 'comfy-mcp-proxy-tests-12345678_tests'],
+    })
+  })
+
+  test('networkName fails clearly when the Compose network does not exist in the project', async () => {
+    const envPath = createTemporaryEnvPath()
+    const composeFile = '/fake/tests/compose.yaml'
+    const runner: DockerRunner = async () => ok('')
+
+    const stack = await startTestsStack({ composeFile, envPath, runDocker: runner })
+
+    await expect(stack.networkName('missing')).rejects.toThrow(/compose network missing not found/)
+  })
+
+  test('lists entries under a Compose volume path read-only via find, stripped and sorted', async () => {
+    const envPath = createTemporaryEnvPath()
+    const composeFile = '/fake/tests/compose.yaml'
+    const calls: string[][] = []
+    const runner: DockerRunner = async (arguments_) => {
+      calls.push([...arguments_])
+      if (arguments_[0] === 'volume' && arguments_[1] === 'ls') {
+        return ok('comfy-mcp-proxy-tests-12345678_comfyui-basedir\n')
+      }
+      if (arguments_[0] === 'run' && arguments_.includes('find')) {
+        return ok('/volume/models/vae/shared-dummy.safetensors\n/volume/models\n/volume/models/vae\n')
+      }
+      return ok()
+    }
+
+    const stack = await startTestsStack({ composeFile, envPath, runDocker: runner })
+
+    const entries = await stack.listVolumeEntries('comfyui-basedir', 'models', 'reader:image')
+    expect(entries).toEqual(['models', 'models/vae', 'models/vae/shared-dummy.safetensors'])
+    expect(calls.at(-1)).toEqual([
+      'run',
+      '--rm',
+      '--mount',
+      'type=volume,source=comfy-mcp-proxy-tests-12345678_comfyui-basedir,target=/volume,readonly',
+      '--entrypoint',
+      'find',
+      'reader:image',
+      '/volume/models',
+    ])
+  })
 })
