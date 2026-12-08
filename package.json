@@ -6,6 +6,7 @@
     "format": "prettier --write .",
     "format:check": "prettier --check .",
     "lint": "biome check .",
+    "lint:compose": "docker compose --file tests/compose.yaml config --quiet",
     "lint:fix": "biome check --write .",
     "lint:sh": "git ls-files -- '*.sh' ':!:**/skills/**' | xargs --no-run-if-empty shellcheck",
     "prepare": "husky",

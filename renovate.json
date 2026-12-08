@@ -1,6 +1,15 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
   "extends": ["config:recommended", "customManagers:biomeVersions"],
+  "ignorePaths": [
+    "**/node_modules/**",
+    "**/bower_components/**",
+    "**/vendor/**",
+    "**/examples/**",
+    "**/__tests__/**",
+    "**/test/**",
+    "**/__fixtures__/**"
+  ],
   "schedule": ["before 6am on Monday"],
   "semanticCommits": "enabled",
   "minimumReleaseAge": "3 days",
@@ -40,6 +49,14 @@
     },
     {
       "customType": "regex",
+      "description": "ComfyUI git tag pin in the test-only ComfyUI Dockerfile",
+      "managerFilePatterns": ["/^tests/Dockerfile\\.comfyui$/"],
+      "matchStrings": ["(?:^|\\n)ARG COMFYUI_VERSION=[\"']?(?<currentValue>[^\\s\"']+)[\"']?"],
+      "datasourceTemplate": "github-tags",
+      "depNameTemplate": "Comfy-Org/ComfyUI"
+    },
+    {
+      "customType": "regex",
       "description": "semantic-release and its exec plugin, pinned in the CI workflow",
       "managerFilePatterns": ["/^\\.github/workflows/ci\\.yml$/"],
       "matchStrings": [
@@ -72,13 +89,14 @@
       "groupName": "biome"
     },
     {
-      "description": "Group minor and patch updates into a single PR; majors stay separate. The image pins and the tooling pinned in the workflow stay out, so each keeps a PR of its own",
+      "description": "Group minor and patch updates into a single PR; majors stay separate. The image pins, the test-only ComfyUI pin and the tooling pinned in the workflow stay out, so each keeps a PR of its own",
       "matchUpdateTypes": ["minor", "patch"],
       "matchDepNames": [
         "!comfy-cli",
         "!comfy-mcp",
         "!mcp-proxy",
         "!astral/uv",
+        "!Comfy-Org/ComfyUI",
         "!semantic-release",
         "!@semantic-release/exec",
         "!node",
@@ -108,6 +126,13 @@
       "matchDepTypes": ["action"],
       "matchUpdateTypes": ["digest", "pinDigest"],
       "groupName": "github action digests",
+      "automerge": true,
+      "platformAutomerge": false,
+      "automergeStrategy": "squash"
+    },
+    {
+      "description": "ComfyUI is a test-only dependency whose updates are validated by the Container suite on every pull request, so its bumps automerge by squash in a PR of their own across all update types",
+      "matchDepNames": ["Comfy-Org/ComfyUI"],
       "automerge": true,
       "platformAutomerge": false,
       "automergeStrategy": "squash"

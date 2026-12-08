@@ -3,5 +3,13 @@
   "indent": 2,
   "binaryNextLine": false,
   "switchCaseIndent": true,
-  "spaceRedirects": true
+  "spaceRedirects": true,
+  "overrides": [
+    {
+      "files": "**/Dockerfile.*",
+      "options": {
+        "parser": "dockerfile"
+      }
+    }
+  ]
 }

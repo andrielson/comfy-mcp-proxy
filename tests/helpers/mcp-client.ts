@@ -1,8 +1,21 @@
 // A minimal MCP client over the Streamable HTTP transport, on top of the HTTP
 // probe: initialize, the initialized notification, tools/list and tools/call.
-import { probe } from './http-probe.ts'
+import { probe as defaultProbe, type ProbeRequest, type ProbeResponse } from './http-probe.ts'
 import { isRecord, parseJson } from './json.ts'
 import type { ProbeTarget } from './topologies.ts'
+
+export type Probe = (target: ProbeTarget, image: string, request: ProbeRequest) => Promise<ProbeResponse>
+
+export interface McpRequestOptions {
+  // Per-request timeout forwarded to the HTTP probe; falls back to the probe's
+  // default when omitted.
+  timeoutMs?: number
+}
+
+export interface OpenMcpSessionOptions {
+  // HTTP probe used for the session's requests; defaults to the Docker probe.
+  probe?: Probe
+}
 
 export interface JsonRpcMessage {
   jsonrpc: string
@@ -31,15 +44,29 @@ export interface McpSession {
   sessionId: string | undefined
   tools: McpTool[]
   // One JSON-RPC request inside the session.
-  request: (method: string, params?: Record<string, unknown>) => Promise<Exchange>
+  request: (method: string, params?: Record<string, unknown>, options?: McpRequestOptions) => Promise<Exchange>
+}
+
+export interface McpImageContent {
+  // MIME type of the image, e.g. image/png.
+  mimeType: string
+  // Base64-encoded image bytes.
+  data: string
 }
 
 export interface ToolCall {
   exchange: Exchange
+  // Whether the tool reported a failure. Tool-level errors arrive as HTTP 200
+  // JSON-RPC results carrying `isError: true`, never as JSON-RPC error objects;
+  // defaults to `false` when omitted.
+  isError: boolean
   // Every JSON payload of the result, so a value can be looked up wherever
   // the server put it: the parsed text content blocks and the structured
   // content, when there is one.
   json: unknown[]
+  // The image content blocks of the result, e.g. the inline PNGs
+  // `fetch_outputs` returns alongside its JSON text block.
+  images: McpImageContent[]
 }
 
 export const authorizationHeader = (accessToken: string | undefined): Record<string, string> =>
@@ -81,6 +108,7 @@ interface PendingRequest {
   // Unset for a notification.
   identifier: number | undefined
   params: Record<string, unknown> | undefined
+  timeoutMs?: number
 }
 
 const postJson = async (
@@ -89,6 +117,7 @@ const postJson = async (
   accessToken: string | undefined,
   sessionId: string | undefined,
   pending: PendingRequest,
+  sendProbe: Probe,
 ): Promise<Exchange> => {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -105,12 +134,14 @@ const postJson = async (
   if (pending.params !== undefined) {
     payload.params = pending.params
   }
-  const response = await probe(target, image, {
+  const probeRequest: ProbeRequest = {
     method: 'POST',
     url: `${target.baseUrl}/mcp`,
     headers,
     body: JSON.stringify(payload),
-  })
+    ...(pending.timeoutMs === undefined ? {} : { timeoutMs: pending.timeoutMs }),
+  }
+  const response = await sendProbe(target, image, probeRequest)
   return {
     status: response.status,
     headers: response.headers,
@@ -142,29 +173,52 @@ export const openMcpSession = async (
   target: ProbeTarget,
   image: string,
   accessToken: string | undefined,
+  options?: OpenMcpSessionOptions,
 ): Promise<McpSession> => {
-  const initialized = await postJson(target, image, accessToken, undefined, {
-    method: 'initialize',
-    identifier: 1,
-    params: {
-      protocolVersion: '2025-06-18',
-      capabilities: {},
-      clientInfo: { name: 'comfy-mcp-proxy-tests', version: '0.0.0' },
+  const sendProbe = options?.probe ?? defaultProbe
+  const initialized = await postJson(
+    target,
+    image,
+    accessToken,
+    undefined,
+    {
+      method: 'initialize',
+      identifier: 1,
+      params: {
+        protocolVersion: '2025-06-18',
+        capabilities: {},
+        clientInfo: { name: 'comfy-mcp-proxy-tests', version: '0.0.0' },
+      },
     },
-  })
+    sendProbe,
+  )
   if (initialized.status !== 200 || initialized.message?.result === undefined) {
     throw new Error(`initialize answered ${describe(initialized)}`)
   }
   const sessionId = initialized.headers['mcp-session-id']
   let nextIdentifier = 2
-  const request = (method: string, params?: Record<string, unknown>) =>
-    postJson(target, image, accessToken, sessionId, { method, identifier: nextIdentifier++, params })
+  const request = (method: string, params?: Record<string, unknown>, requestOptions?: McpRequestOptions) =>
+    postJson(
+      target,
+      image,
+      accessToken,
+      sessionId,
+      { method, identifier: nextIdentifier++, params, timeoutMs: requestOptions?.timeoutMs },
+      sendProbe,
+    )
 
-  const acknowledged = await postJson(target, image, accessToken, sessionId, {
-    method: 'notifications/initialized',
-    identifier: undefined,
-    params: undefined,
-  })
+  const acknowledged = await postJson(
+    target,
+    image,
+    accessToken,
+    sessionId,
+    {
+      method: 'notifications/initialized',
+      identifier: undefined,
+      params: undefined,
+    },
+    sendProbe,
+  )
   if (acknowledged.status !== 202) {
     throw new Error(`notifications/initialized answered ${describe(acknowledged)}`)
   }
@@ -185,14 +239,26 @@ export const callTool = async (
   session: McpSession,
   name: string,
   arguments_: Record<string, unknown> = {},
+  options?: McpRequestOptions,
 ): Promise<ToolCall> => {
-  const exchange = await session.request('tools/call', { name, arguments: arguments_ })
+  const exchange = await session.request('tools/call', { name, arguments: arguments_ }, options)
   const result = exchange.message?.result
+  const isError = result?.isError === true
   const json: unknown[] = []
+  const images: McpImageContent[] = []
   const content = result?.content
   if (Array.isArray(content)) {
     for (const block of content) {
-      if (isRecord(block) && typeof block.text === 'string') {
+      if (!isRecord(block)) {
+        continue
+      }
+      if (block.type === 'image') {
+        // A well-formed image block carries both fields; malformed ones are
+        // skipped rather than guessed at.
+        if (typeof block.mimeType === 'string' && typeof block.data === 'string') {
+          images.push({ mimeType: block.mimeType, data: block.data })
+        }
+      } else if (typeof block.text === 'string') {
         json.push(...parseJson(block.text))
       }
     }
@@ -200,5 +266,29 @@ export const callTool = async (
   if (isRecord(result?.structuredContent)) {
     json.push(result.structuredContent)
   }
-  return { exchange, json }
+  return { exchange, isError, json, images }
+}
+
+// The text of every text content block, joined by newlines — a tool's textual
+// output, JSON or plain. Falls back to the JSON-RPC error message and then to
+// the raw body, so a failed call always has something to show in diagnostics.
+export const toolResultText = (call: ToolCall): string => {
+  const result = call.exchange.message?.result
+  const content = result?.content
+  const parts: string[] = []
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (isRecord(block) && typeof block.text === 'string') {
+        parts.push(block.text)
+      }
+    }
+  }
+  if (parts.length > 0) {
+    return parts.join('\n')
+  }
+  const rpcError = call.exchange.message?.error?.message
+  if (typeof rpcError === 'string' && rpcError.length > 0) {
+    return rpcError
+  }
+  return call.exchange.body
 }

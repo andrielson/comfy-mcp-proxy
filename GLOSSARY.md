@@ -64,8 +64,14 @@ _Avoid_: script tests, white-box tests
 
 **Container suite**:
 The tests of the **Image**'s contract, run with Docker: the **CLI tools** and their
-**Version pins**, the HTTP surface, and one MCP session without a **ComfyUI**.
+**Version pins**, the HTTP surface, and MCP sessions without and with a live **ComfyUI**
+(the **Tests stack** provides the live one).
 _Avoid_: integration suite, docker tests
+
+**Tests stack**:
+The throwaway Compose stack, declared under `tests/`, that stands the **Image** up next to
+a live **ComfyUI** for the **Container suite**. It is never a deployment template.
+_Avoid_: test compose, CI stack
 
 ### Topologies
 
@@ -80,6 +86,10 @@ _Avoid_: sidecar topology, netns mode
 The **Image** and **ComfyUI** are separate services on one Docker network, so **ComfyUI**
 is reached by its service name.
 _Avoid_: bridge topology, separate containers
+
+**Shared models directory**:
+The **ComfyUI** models directory mounted into the **Image**'s container, through which
+models downloaded by the **ComfyUI MCP server** reach **ComfyUI**.
 
 ### Releases
 

@@ -1,0 +1,59 @@
+# syntax=docker/dockerfile:1
+# Test-only CPU ComfyUI image for the Tests stack. Named distinctly from the
+# Image's `src/Dockerfile` so Renovate's `/(^|/)Dockerfile$/` rules never match
+# this file.
+#
+# UV_VERSION tracks the Image's uv pin (shared astral/uv dependency in
+# Renovate); UV_PYTHON_VERSION stays on Python 3.12 (bumped by hand, because
+# ComfyUI's upstream requirements only resolve to wheels on 3.12);
+# COMFYUI_VERSION pins the upstream ComfyUI git tag.
+ARG COMFYUI_VERSION=v0.47.4
+ARG UV_PYTHON_VERSION=3.12
+ARG UV_VERSION=0.13.12
+
+FROM astral/uv:${UV_VERSION}-python${UV_PYTHON_VERSION}-trixie-slim
+
+# Redeclare the global build ARGs needed inside this stage without repeating
+# their values, so each version pin appears on exactly one line.
+ARG COMFYUI_VERSION
+
+ENV GIT_PYTHON_REFRESH="quiet" \
+  UV_COMPILE_BYTECODE=1 \
+  UV_LINK_MODE="copy" \
+  UV_MALWARE_CHECK=1
+
+# Install git only to shallow-clone the pinned ComfyUI tag, then install the
+# unmodified upstream requirements against CPU-only PyTorch wheels.
+RUN apt-get update \
+  && apt-get install --yes --no-install-recommends ca-certificates git \
+  && git clone --depth 1 --branch "${COMFYUI_VERSION}" --single-branch https://github.com/Comfy-Org/ComfyUI.git /opt/comfyui \
+  && rm --recursive --force /opt/comfyui/.git /var/lib/apt/lists/*
+
+RUN --mount=type=cache,target=/root/.cache/uv \
+  uv pip install --system --torch-backend=cpu --requirements /opt/comfyui/requirements.txt
+
+# Create the unprivileged uid/gid 1000 user matching production parity and bake
+# `/basedir` populated with ComfyUI's standard `models/` subfolders and runtime
+# directories owned by 1000:1000. A fresh named volume inherits this layout and
+# ownership on first mount, so `/basedir/models` is never empty and no runtime
+# entrypoint or `chown` is needed.
+RUN groupadd --gid 1000 comfyui \
+  && useradd --uid 1000 --gid 1000 --create-home comfyui \
+  && mkdir --parents /basedir/input /basedir/output /basedir/temp /basedir/user \
+  && cp --archive /opt/comfyui/models /basedir/models \
+  && chown --recursive 1000:1000 /basedir
+
+WORKDIR /opt/comfyui
+USER 1000:1000
+
+EXPOSE 8188
+
+# ComfyUI has no /health endpoint; poll /system_stats on loopback. `python3`
+# has no long option for `-c`. Start period sits comfortably above the measured
+# 10-13 s cold start-up; start-interval polls every second so readiness is
+# detected promptly once ComfyUI binds its port.
+HEALTHCHECK --interval=5s --timeout=5s --start-period=60s --start-interval=1s --retries=10 \
+  CMD ["python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8188/system_stats', timeout=3).read()"]
+
+ENTRYPOINT ["python3", "/opt/comfyui/main.py"]
+CMD ["--cpu", "--listen", "0.0.0.0", "--port", "8188", "--disable-auto-launch", "--base-directory", "/basedir"]

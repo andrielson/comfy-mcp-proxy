@@ -129,4 +129,4 @@ export const parsePinLabels = (dockerfile: string): PinLabel[] =>
     return argumentName === undefined ? [] : [{ key: pair.name, argumentName }]
   })
 
-export const readDockerfile = async (): Promise<string> => await Bun.file(dockerfilePath).text()
+export const readDockerfile = async (path: string = dockerfilePath): Promise<string> => await Bun.file(path).text()

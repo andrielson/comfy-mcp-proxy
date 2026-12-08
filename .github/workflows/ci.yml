@@ -71,6 +71,8 @@ jobs:
         run: bun run typecheck
       - name: ShellCheck
         run: bun run lint:sh
+      - name: Compose
+        run: bun run lint:compose
       # The unit suite needs no Docker; the container suite runs in the job
       # below.
       - name: Unit suite
