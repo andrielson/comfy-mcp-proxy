@@ -1,0 +1,46 @@
+# Tests stack: a throwaway Compose project the Container suite brings up to
+# run the Image against a live CPU-only ComfyUI. It is never a deployment
+# template: the README keeps its own snippets.
+#
+# Identity is per worktree (COMPOSE_PROJECT_NAME in git-ignored tests/.env,
+# plus explicit --project-name from the suite), so this file declares no
+# container_name and no fixed image: tags. One internal network, no published
+# ports. Interpolated tokens use `${VAR:-}` so `docker compose config --quiet`
+# passes on a clean checkout without `.env` or exported variables.
+services:
+  comfyui:
+    build:
+      context: .
+      dockerfile: Dockerfile.comfyui
+    networks:
+      - tests
+    volumes:
+      - type: volume
+        source: comfyui-basedir
+        target: /basedir
+
+  comfy-mcp-shared:
+    build:
+      context: ../src
+      dockerfile: Dockerfile
+    depends_on:
+      comfyui:
+        condition: service_healthy
+    environment:
+      DO_NOT_TRACK: "1"
+      MCP_PROXY_AUTH_TOKEN: ${MCP_PROXY_AUTH_TOKEN_SHARED:-}
+    init: true
+    network_mode: "service:comfyui"
+    volumes:
+      - type: volume
+        source: comfyui-basedir
+        target: /root/comfy/ComfyUI/models
+        volume:
+          subpath: models
+
+networks:
+  tests:
+    internal: true
+
+volumes:
+  comfyui-basedir:

@@ -13,3 +13,11 @@ export const dockerfileContextDirectory = join(repositoryRoot, 'src')
 export const renovateConfigPath = join(repositoryRoot, 'renovate.json')
 
 export const workflowPath = join(repositoryRoot, '.github', 'workflows', 'ci.yml')
+
+export const testsDirectory = join(repositoryRoot, 'tests')
+
+export const testsComposePath = join(testsDirectory, 'compose.yaml')
+
+export const testsEnvPath = join(testsDirectory, '.env')
+
+export const comfyuiDockerfilePath = join(testsDirectory, 'Dockerfile.comfyui')

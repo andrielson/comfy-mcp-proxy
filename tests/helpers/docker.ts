@@ -14,8 +14,12 @@ export interface CommandResult {
 
 // Runs `docker <arguments>` and reports instead of throwing, for the callers
 // that inspect the exit code or clean up unconditionally.
-export const runDocker = async (arguments_: readonly string[]): Promise<CommandResult> => {
-  const result = await $`docker ${arguments_}`.quiet().nothrow()
+export const runDocker = async (
+  arguments_: readonly string[],
+  environment?: Record<string, string>,
+): Promise<CommandResult> => {
+  const command = $`docker ${arguments_}`.quiet().nothrow()
+  const result = environment === undefined ? await command : await command.env({ ...process.env, ...environment })
   return {
     exitCode: result.exitCode,
     stdout: result.stdout.toString(),

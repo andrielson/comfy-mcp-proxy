@@ -1,9 +1,10 @@
 // Pre-commit hook: run the lint-staged fixers (Biome on the TS family,
 // Prettier on markdown/yaml/shell/Dockerfile), then the blocking gates:
-// ShellCheck on staged shell files, a check that the rulesync-generated agent
-// files are up to date, the full type check, and the unit suite. The container
-// suite is deliberately not among them: it builds an image, so it stays a CI
-// gate (the same split the workflow runs).
+// ShellCheck on staged shell files, Compose validation on staged Compose files,
+// a check that the rulesync-generated agent files are up to date, the full type
+// check, and the unit suite. The container suite is deliberately not among
+// them: it builds an image, so it stays a CI gate (the same split the workflow
+// runs).
 // Husky runs the extensionless shell shim `pre-commit`, which delegates here.
 // To skip it in an emergency: `git commit --no-verify`.
 import { $ } from 'bun'
@@ -34,6 +35,16 @@ if (shellFiles.length > 0) {
   const shellcheck = await $`shellcheck ${shellFiles}`.nothrow()
   if (shellcheck.exitCode !== 0) {
     console.error("pre-commit: ShellCheck found issues. Run 'bun run lint:sh' for the full report.")
+    process.exit(1)
+  }
+}
+
+const composeFiles = await stagedFiles('*compose*.yml', '*compose*.yaml')
+
+if (composeFiles.length > 0) {
+  const compose = await $`bun run lint:compose`.nothrow()
+  if (compose.exitCode !== 0) {
+    console.error("pre-commit: Compose validation failed. Run 'bun run lint:compose' for details.")
     process.exit(1)
   }
 }
